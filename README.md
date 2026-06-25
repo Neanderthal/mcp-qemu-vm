@@ -387,6 +387,26 @@ mark_screen()        # view the annotated screenshot + legend (0 -> "File", 1 ->
 click_mark(1)        # click element #1 at its exact center
 ```
 
+### Verification (self-checking actions)
+
+Inside nested Citrix sessions, exit codes and "no error" mean nothing — only the
+pixels are ground truth. These tools turn *"did it work?"* into a real OCR check,
+so automation can confirm and self-correct instead of acting blind.
+
+| Tool | Description |
+|------|-------------|
+| `verify_text(query, region, min_conf)` | PASS/FAIL: is `query` visible now? Optional `[x,y,w,h]` region |
+| `wait_for_text(query, timeout, interval, region)` | Poll until `query` appears (or time out) — for slow redraws |
+| `type_and_verify(text, expect, clear_first, retries, region)` | Type, then OCR-confirm it landed; retries if `clear_first` clears the field |
+
+```python
+click_text("Save"); verify_text("Saved")           # confirm the click did something
+press_keys(["Ctrl","p"]); wait_for_text("> ")       # wait for the palette to open
+type_and_verify("invoice 2026", expect="invoice 2026")  # type and confirm it stuck
+# safe retry: clear the field each attempt, then retype
+type_and_verify("hello", clear_first=["Ctrl","a"], retries=2)
+```
+
 **Host requirements:** `tesseract` (the binary) plus `pillow` and `pytesseract`
 in the server's Python env. These are optional — the rest of the server runs
 without them; only the OCR (`find_text`/`click_text`) and zoom (`zoom`) tools

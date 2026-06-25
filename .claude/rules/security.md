@@ -5,7 +5,7 @@
 All xdotool/scrot commands run over SSH. User-supplied values must never be interpolated directly into shell commands.
 
 ### type_text()
-Uses `xdotool type --file -` with text piped to stdin. Text never touches the shell. Do NOT revert to shell escaping. The `human=True` cadence mode types word-by-word with a per-word `--delay <int>`; the delay is always `max(0, int(...))` (never user text), so nothing user-controlled is interpolated.
+Types via explicit `xdotool key` events: each character maps to a fixed keysym from `_char_to_key` (US keymap), and runs of shifted characters are wrapped in a sustained Shift hold (`keydown shift; sleep; key ...; sleep; keyup shift`) to beat the Citrix Shift race (README Known Issue #7). Keysyms are validated against `_VALID_KEYSYM` and `shlex.quote`d — the user's text never reaches the shell as text, only as a fixed safe keysym vocabulary. Non-ASCII characters fall back to `xdotool type --file -` (text piped via stdin, never the shell — keeps the Cyrillic fix). Delays are always `max(0, int(...))`. Do NOT revert to interpolating user text into the command line.
 
 ### press_keys()
 Key names are validated against `VALID_KEY_PATTERN = re.compile(r"^[A-Za-z0-9_]+$")` before use. The key combo is `shlex.quote()`d. Rejects `;`, `$`, backticks, pipes.

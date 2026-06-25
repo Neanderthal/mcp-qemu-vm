@@ -22,4 +22,7 @@ Env vars (or `.env`): `VM_HOST`, `VM_USER`, `VM_PORT`, `VM_DISPLAY`, `VM_IDENTIT
 
 ## Rules
 
-See `.claude/rules/` for detailed rules on architecture, security, and conventions.
+See `.claude/rules/` for detailed rules:
+- `automation-playbook.md` — **how to drive the VM effectively** (layer model, tool selection, verify-don't-trust loop, recovery). Read this before automating the nested Citrix session.
+- `architecture.md` — components and tool categories
+- `security.md` — shell-injection / path-traversal / typing safety

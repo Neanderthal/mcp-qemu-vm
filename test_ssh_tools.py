@@ -46,6 +46,7 @@ from server import (
     _keyseq_cmd,
     _match_text_boxes,
     _move_cmd,
+    _norm_region,
     _parse_frame_extents,
     _render_marks,
     _run_type,
@@ -54,10 +55,14 @@ from server import (
     _scroll_cmd,
     _text_to_runs,
     _type_cmd,
+    _words_in_region,
     _zoom_map,
     _zoom_region,
     get_screenshot,
     run_actions,
+    type_and_verify,
+    verify_text,
+    wait_for_text,
 )
 
 DISPLAY_Q = "':0'"
@@ -1031,6 +1036,122 @@ def test_render_marks_returns_same_size_png():
     out_bytes = _render_marks(buf.getvalue(), marks)
     out = Image.open(io.BytesIO(out_bytes))
     assert out.size == (200, 100)
+
+
+# ---------- self-verifying actions (verify / wait_for / type_and_verify) ----------
+
+
+def _word(text, left=0, top=0, w=20, h=10, conf=90, line=0):
+    return {
+        "text": text, "conf": conf, "left": left, "top": top,
+        "width": w, "height": h, "line": line,
+    }
+
+
+def _patch_ocr(monkeypatch, words_or_fn):
+    """Stub the screen-grab + OCR so the verify tools see canned words.
+
+    *words_or_fn* is either a fixed word list or a callable(png)->words (to vary
+    results across polls). asyncio.sleep is also neutralised.
+    """
+    async def _fake_grab(_ssh):
+        return b""
+
+    async def _no_sleep(_):
+        return None
+
+    monkeypatch.setattr(server, "_grab_png", _fake_grab)
+    monkeypatch.setattr(server.asyncio, "sleep", _no_sleep)
+    if callable(words_or_fn):
+        monkeypatch.setattr(server, "_ocr_words", words_or_fn)
+    else:
+        monkeypatch.setattr(server, "_ocr_words", lambda _png: list(words_or_fn))
+
+
+def test_norm_region_validates_shape():
+    assert _norm_region(None) is None
+    assert _norm_region([1, 2, 3, 4]) == [1, 2, 3, 4]
+    with pytest.raises(ValueError):
+        _norm_region([1, 2, 3])
+
+
+def test_words_in_region_filters_by_center():
+    words = [_word("in", left=0, top=0), _word("out", left=100, top=0)]
+    assert _norm_region([0, 0, 50, 50]) == [0, 0, 50, 50]
+    kept = _words_in_region(words, [0, 0, 50, 50])
+    assert [w["text"] for w in kept] == ["in"]
+    assert _words_in_region(words, None) == words  # no restriction
+
+
+def test_verify_text_pass_and_fail(monkeypatch):
+    _patch_ocr(monkeypatch, [_word("INSERT")])
+    ctx = FakeCtx(FakeApp(FakeSSH()))
+    assert asyncio.run(verify_text("INSERT", ctx=ctx)).startswith("PASS")
+    assert asyncio.run(verify_text("NORMAL", ctx=ctx)).startswith("FAIL")
+
+
+def test_verify_text_region_restricts_match(monkeypatch):
+    _patch_ocr(monkeypatch, [_word("OK", left=100, top=0)])  # center (110, 5)
+    ctx = FakeCtx(FakeApp(FakeSSH()))
+    assert asyncio.run(verify_text("OK", ctx=ctx)).startswith("PASS")
+    out = asyncio.run(verify_text("OK", region=[0, 0, 50, 50], ctx=ctx))
+    assert out.startswith("FAIL")  # the only "OK" is outside the region
+
+
+def test_wait_for_text_found_after_some_polls(monkeypatch):
+    calls = {"n": 0}
+
+    def fake_ocr(_png):
+        calls["n"] += 1
+        return [_word("Ready")] if calls["n"] >= 3 else []
+
+    _patch_ocr(monkeypatch, fake_ocr)
+    ctx = FakeCtx(FakeApp(FakeSSH()))
+    out = asyncio.run(wait_for_text("Ready", timeout=5, interval=0.5, ctx=ctx))
+    assert out.startswith("Found")
+    assert calls["n"] == 3  # polled until it appeared
+
+
+def test_wait_for_text_times_out(monkeypatch):
+    _patch_ocr(monkeypatch, [])  # never appears
+    ctx = FakeCtx(FakeApp(FakeSSH()))
+    out = asyncio.run(wait_for_text("Nope", timeout=1, interval=0.5, ctx=ctx))
+    assert out.startswith("TIMEOUT")
+
+
+def test_type_and_verify_pass_types_via_key_events(monkeypatch):
+    _patch_ocr(monkeypatch, [_word("hello")])
+    ssh = FakeSSH()
+    out = asyncio.run(type_and_verify("hello", ctx=FakeCtx(FakeApp(ssh))))
+    assert out.startswith("PASS")
+    assert any("xdotool key --delay" in c for c in _cmds(ssh))
+
+
+def test_type_and_verify_fail_no_retry_without_clear(monkeypatch):
+    _patch_ocr(monkeypatch, [_word("world")])  # never matches "hello"
+    ctx = FakeCtx(FakeApp(FakeSSH()))
+    # retries requested but no clear_first -> capped at a single attempt
+    out = asyncio.run(type_and_verify("hello", retries=3, ctx=ctx))
+    assert out.startswith("FAIL")
+    assert "1 attempt" in out
+
+
+def test_type_and_verify_retries_with_clear_first(monkeypatch):
+    calls = {"n": 0}
+
+    def fake_ocr(_png):
+        calls["n"] += 1
+        return [_word("hi")] if calls["n"] >= 2 else []
+
+    _patch_ocr(monkeypatch, fake_ocr)
+    ssh = FakeSSH()
+    ctx = FakeCtx(FakeApp(ssh))
+    out = asyncio.run(
+        type_and_verify("hi", clear_first=["Ctrl", "a"], retries=2, ctx=ctx)
+    )
+    assert out.startswith("PASS")
+    assert "attempt 2/3" in out
+    assert any("ctrl+a" in c for c in _cmds(ssh))  # field cleared before retyping
 
 
 async def check_connection() -> bool:

@@ -18,6 +18,8 @@
 - **SSH Operations**: `ssh_execute`, `ssh_upload`, `ssh_download`, `ssh_connection_info`
 - **Display Calibration**: `display_calibration_info` — shows/re-probes coordinate scale factors
 - **Screenshots**: `take_screenshot` — via scrot, saved to project folder, exposed as MCP resource `vm://screenshot/{id}`
+- **Object Location (OCR)**: `find_text`, `click_text`, `zoom`, `click_zoomed`, `mark_screen`, `click_mark` — locate elements by visible text / magnify / numbered overlays instead of guessing coordinates
+- **Verification (self-checking)**: `verify_text`, `wait_for_text`, `type_and_verify` — confirm an action landed via OCR (pixels are the only ground truth inside Citrix); share `_locate_text` (screenshot → OCR → match, optional `[x,y,w,h]` region)
 
 ## Automatic Logging
 

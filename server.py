@@ -1289,6 +1289,197 @@ def _format_matches(query: str, matches: list[dict]) -> str:
     return f"Found {len(matches)} match(es) for {query!r}:\n" + "\n".join(lines)
 
 
+# ---------- self-verifying actions ----------
+# Inside Citrix the only way to confirm an action landed is to read pixels back
+# (exit codes lie — see README Known Issues #4/#5). These helpers reuse the OCR
+# pipeline to turn "did it work?" into a real check: verify_text (assert now),
+# wait_for_text (poll through a slow redraw), type_and_verify (type then confirm).
+
+
+def _norm_region(region: list[int] | None) -> list[int] | None:
+    """Validate an optional ``[x, y, width, height]`` screenshot-space region."""
+    if region is None:
+        return None
+    if len(region) != 4:
+        raise ValueError("region must be [x, y, width, height]")
+    return [int(v) for v in region]
+
+
+def _words_in_region(words: list[dict], region: list[int] | None) -> list[dict]:
+    """Keep only words whose box center lies inside *region* (screenshot-space).
+    None means no restriction. Pure/unit-testable."""
+    if region is None:
+        return words
+    x, y, w, h = region
+    x2, y2 = x + w, y + h
+    return [
+        word
+        for word in words
+        if x <= word["left"] + word["width"] // 2 <= x2
+        and y <= word["top"] + word["height"] // 2 <= y2
+    ]
+
+
+async def _locate_text(
+    ssh: asyncssh.SSHClientConnection,
+    query: str,
+    min_conf: float,
+    region: list[int] | None,
+) -> tuple[list[dict], int]:
+    """Screenshot → OCR → match *query* (optionally restricted to *region*).
+    Returns ``(matches, n_words_searched)``. Shared by the verify tools."""
+    png = await _grab_png(ssh)
+    words = await asyncio.to_thread(_ocr_words, png)
+    words = _words_in_region(words, region)
+    return _match_text_boxes(words, query, min_conf), len(words)
+
+
+@mcp.tool()
+async def verify_text(
+    query: str,
+    region: list[int] | None = None,
+    min_conf: float = 40.0,
+    ctx: Context[ServerSession, AppContext] | None = None,
+) -> str:
+    """
+    Check whether *query* text is currently visible on screen (OCR). Returns
+    PASS/FAIL — the building block for self-verifying automation.
+
+    Use it to confirm an action actually landed instead of trusting it: after a
+    click, after a window switch, after typing. In nested Citrix sessions exit
+    codes and "no error" mean nothing — only the pixels are ground truth.
+
+    Args:
+        query: Visible text that should be present (e.g. "Saved", "INSERT").
+        region: Optional [x, y, width, height] in screenshot-space to restrict
+            the search (e.g. a status bar) — cuts false positives.
+        min_conf: Minimum OCR confidence 0-100 (default 40).
+    """
+    app_ctx = ctx.request_context.lifespan_context  # type: ignore[union-attr]
+    region = _norm_region(region)
+    matches, nwords = await _locate_text(app_ctx.ssh, query, min_conf, region)
+    scope = " in region" if region else ""
+    if matches:
+        m = matches[0]
+        result = (
+            f"PASS: {query!r} visible ({len(matches)} match(es); "
+            f"first ({m['cx']}, {m['cy']}))"
+        )
+    else:
+        result = f"FAIL: {query!r} not visible (OCR'd {nwords} words{scope})"
+    _log_tool_call(ctx, "verify_text", {"query": query}, result)
+    return result
+
+
+@mcp.tool()
+async def wait_for_text(
+    query: str,
+    timeout: float = 10.0,
+    interval: float = 0.5,
+    region: list[int] | None = None,
+    min_conf: float = 40.0,
+    ctx: Context[ServerSession, AppContext] | None = None,
+) -> str:
+    """
+    Poll the screen until *query* appears, or *timeout* elapses.
+
+    Use after an action that triggers a slow Citrix redraw (opening a menu,
+    loading a page, running a command) instead of guessing a fixed wait() — it
+    returns as soon as the text shows up, and reports a timeout if it never does.
+
+    Args:
+        query: Visible text to wait for.
+        timeout: Max seconds to wait (default 10).
+        interval: Seconds between screenshot checks (default 0.5).
+        region: Optional [x, y, width, height] to restrict the search.
+        min_conf: Minimum OCR confidence 0-100 (default 40).
+    """
+    app_ctx = ctx.request_context.lifespan_context  # type: ignore[union-attr]
+    region = _norm_region(region)
+    interval = max(0.05, float(interval))
+    checks = max(1, int(float(timeout) / interval) + 1)
+    for i in range(checks):
+        matches, _ = await _locate_text(app_ctx.ssh, query, min_conf, region)
+        if matches:
+            m = matches[0]
+            result = (
+                f"Found {query!r} after ~{i * interval:.1f}s "
+                f"({i + 1} checks) at ({m['cx']}, {m['cy']})"
+            )
+            _log_tool_call(ctx, "wait_for_text", {"query": query}, result)
+            return result
+        if i < checks - 1:
+            await asyncio.sleep(interval)
+    result = f"TIMEOUT: {query!r} not seen in {timeout}s ({checks} checks)"
+    _log_error(ctx, "wait_for_text", result)
+    return result
+
+
+@mcp.tool()
+async def type_and_verify(
+    text: str,
+    expect: str | None = None,
+    clear_first: list[str] | None = None,
+    retries: int = 0,
+    settle: float = 0.4,
+    region: list[int] | None = None,
+    human: bool = False,
+    min_conf: float = 40.0,
+    ctx: Context[ServerSession, AppContext] | None = None,
+) -> str:
+    """
+    Type *text*, then confirm it landed by OCR — the self-correcting way to enter
+    text into a flaky nested field.
+
+    After typing, the screen is OCR'd and *expect* (default: *text* itself) must
+    be visible, else it reports FAIL with what OCR saw. For multi-line text, pass
+    a short distinctive single-line *expect* token (the matcher is line-based).
+
+    Retries: only safe if you provide *clear_first* — a key combo that clears the
+    field (e.g. ["Ctrl", "a"] in a single-line box, so typing replaces the
+    selection). Each attempt then clears, types, and re-checks. WITHOUT
+    *clear_first*, retries are skipped (re-typing an uncleared field duplicates).
+    ⚠️ Pick *clear_first* for the actual widget — Ctrl+a means "start of line" in
+    a terminal/vim, not "select all".
+
+    Args:
+        text: The literal text to type (Shift-safe, see type_text).
+        expect: Text to verify is visible afterwards (default: *text*).
+        clear_first: Key combo to clear the field before each attempt (enables retry).
+        retries: Extra attempts after the first (only used if *clear_first* given).
+        settle: Seconds to wait after typing before checking (default 0.4).
+        region: Optional [x, y, width, height] to restrict the verification.
+        human: Type at the slower human cadence (see type_text).
+        min_conf: Minimum OCR confidence 0-100 (default 40).
+    """
+    app_ctx = ctx.request_context.lifespan_context  # type: ignore[union-attr]
+    ssh = app_ctx.ssh
+    region = _norm_region(region)
+    check = expect if expect is not None else text
+    display = shlex.quote(VM_DISPLAY)
+    attempts = (int(retries) + 1) if clear_first else 1
+    last_words = 0
+    for i in range(attempts):
+        if clear_first:
+            await run_vm_cmd(ssh, _keys_cmd(display, clear_first))
+        await _run_type(ssh, display, text, human=human)
+        await asyncio.sleep(max(0.0, float(settle)))
+        matches, last_words = await _locate_text(ssh, check, min_conf, region)
+        if matches:
+            result = (
+                f"PASS: typed and verified {check!r} visible "
+                f"(attempt {i + 1}/{attempts})"
+            )
+            _log_tool_call(ctx, "type_and_verify", {"chars": len(text)}, result)
+            return result
+    result = (
+        f"FAIL: typed {len(text)} chars but {check!r} not visible after "
+        f"{attempts} attempt(s) (OCR'd {last_words} words)"
+    )
+    _log_error(ctx, "type_and_verify", result)
+    return result
+
+
 @mcp.tool()
 async def find_text(
     query: str,
