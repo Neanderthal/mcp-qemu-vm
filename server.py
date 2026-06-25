@@ -70,6 +70,114 @@ def _type_cmd(display_q: str, delay_ms: int = 10) -> str:
     )
 
 
+# ---------- character -> xdotool key event ----------
+# `xdotool type` produces a shifted character (#, :, !, uppercase, …) by
+# auto-pressing Shift tightly coupled to the keypress. Across the Citrix input
+# boundary that coupling RACES: the inner session intermittently samples the
+# keypress before Shift registers, so `#` arrives as `3`, `:` as `;`, `A` as `a`
+# (confirmed live 2026-06-25 — the same input flipped between runs). Per-char
+# `shift+<base>` chords race the SAME way at speed. What survives is holding
+# Shift as a *sustained* modifier: press Shift, pause so the inner session
+# registers it, tap the base keys, release. So we group consecutive characters by
+# shift state and type each group with one held Shift; unmapped chars (non-ASCII)
+# fall back to `xdotool type` (keeps the Cyrillic fix, README Known Issue #1).
+# The keysym vocabulary is fixed — no user text reaches the shell.
+TYPE_KEY_DELAY_MS = 40  # inter-key delay for the non-human (fast) key path
+SHIFT_HOLD_PRE_S = 0.1  # pause after Shift-down so Citrix registers it before keys
+SHIFT_HOLD_POST_S = 0.05  # pause before Shift-up so the last key lands shifted
+
+_UNSHIFTED_PUNCT = {
+    "`": "grave", "-": "minus", "=": "equal", "[": "bracketleft",
+    "]": "bracketright", "\\": "backslash", ";": "semicolon",
+    "'": "apostrophe", ",": "comma", ".": "period", "/": "slash",
+}
+_SHIFTED_PUNCT = {
+    "~": "grave", "!": "1", "@": "2", "#": "3", "$": "4", "%": "5",
+    "^": "6", "&": "7", "*": "8", "(": "9", ")": "0", "_": "minus",
+    "+": "equal", "{": "bracketleft", "}": "bracketright", "|": "backslash",
+    ":": "semicolon", '"': "apostrophe", "<": "comma", ">": "period", "?": "slash",
+}
+_VALID_KEYSYM = re.compile(r"^[A-Za-z0-9_]+$")
+
+
+def _char_to_key(ch: str) -> tuple[str, bool] | None:
+    """Map one character to ``(base_keysym, needs_shift)`` on the US keymap, or
+    None if we don't know it (caller falls back to `xdotool type`)."""
+    if ch == " ":
+        return ("space", False)
+    if ch == "\t":
+        return ("Tab", False)
+    if "a" <= ch <= "z" or "0" <= ch <= "9":
+        return (ch, False)
+    if "A" <= ch <= "Z":
+        return (ch.lower(), True)
+    if ch in _UNSHIFTED_PUNCT:
+        return (_UNSHIFTED_PUNCT[ch], False)
+    if ch in _SHIFTED_PUNCT:
+        return (_SHIFTED_PUNCT[ch], True)
+    return None
+
+
+def _text_to_runs(text: str) -> list[tuple[str, list[str] | str]]:
+    """Split *text* into ordered runs. Each run is one of:
+    ``("plain", [base, ...])``  unshifted keys, sent as one `xdotool key`;
+    ``("shift", [base, ...])``  shifted keys, sent under one held Shift;
+    ``("type", substring)``     unmapped (non-ASCII) chars, sent via `type` stdin.
+    Consecutive characters of the same kind are grouped so Shift is toggled as
+    little as possible. The runs reproduce *text* exactly."""
+    runs: list[tuple[str, list[str] | str]] = []
+    kind: str | None = None
+    buf: list[str] = []
+
+    def flush() -> None:
+        nonlocal kind, buf
+        if not buf or kind is None:
+            return
+        runs.append((kind, list(buf) if kind in ("plain", "shift") else "".join(buf)))
+        buf = []
+
+    for ch in text:
+        key = _char_to_key(ch)
+        if key is None:
+            nkind, item = "type", ch
+        else:
+            base, needs_shift = key
+            nkind, item = ("shift" if needs_shift else "plain"), base
+        if nkind != kind:
+            flush()
+            kind = nkind
+        buf.append(item)
+    flush()
+    return runs
+
+
+def _keyseq_cmd(
+    display_q: str,
+    bases: list[str],
+    delay_ms: int = TYPE_KEY_DELAY_MS,
+    shift: bool = False,
+) -> str:
+    """Build a command that taps each base keysym in order. With *shift*, the
+    whole run is wrapped in a sustained Shift hold (keydown → pause → keys →
+    pause → keyup) so shifted characters survive the Citrix race. Base keysyms
+    come from the fixed `_char_to_key` vocabulary; each is validated and
+    shlex-quoted so no shell metacharacters can slip through."""
+    delay = max(0, int(delay_ms))
+    for b in bases:
+        if not _VALID_KEYSYM.match(b):
+            raise ValueError(f"unsafe keysym: {b!r}")
+    seq = " ".join(shlex.quote(b) for b in bases)
+    keys = f"DISPLAY={display_q} xdotool key --delay {delay} {seq}"
+    if not shift:
+        return keys
+    # `;` (not `&&`) so Shift is always released even if the key tap errors.
+    return (
+        f"DISPLAY={display_q} xdotool keydown shift; sleep {SHIFT_HOLD_PRE_S}; "
+        f"{keys}; sleep {SHIFT_HOLD_POST_S}; "
+        f"DISPLAY={display_q} xdotool keyup shift"
+    )
+
+
 def _normalize_key(k: str) -> str:
     """Normalise one key for xdotool.
 
@@ -458,16 +566,36 @@ def _human_type_plan(line: str, rng: random.Random) -> list[tuple[str, int, floa
     return plan
 
 
+async def _emit_runs(
+    ssh: asyncssh.SSHClientConnection,
+    display_q: str,
+    text: str,
+    delay_ms: int,
+) -> None:
+    """Type *text* (newline-free) as explicit key events, falling back to
+    `xdotool type` for any unmapped (non-ASCII) characters. Mapped runs go via
+    `xdotool key` so shifted chars hold Shift as a discrete chord and survive the
+    Citrix boundary (see _char_to_combo); unmapped runs go via stdin."""
+    for kind, payload in _text_to_runs(text):
+        if kind == "type":  # unmapped chars: stdin path keeps the Cyrillic fix
+            assert isinstance(payload, str)
+            await ssh.run(_type_cmd(display_q, delay_ms), input=payload, check=True)
+        else:  # "plain" or "shift": explicit key events (Shift held for "shift")
+            assert isinstance(payload, list)
+            cmd = _keyseq_cmd(display_q, payload, delay_ms, shift=(kind == "shift"))
+            await ssh.run(cmd, check=True)
+
+
 async def _type_line_human(
     ssh: asyncssh.SSHClientConnection,
     display_q: str,
     line: str,
     rng: random.Random,
 ) -> None:
-    """Type one line with human cadence: per-word xdotool calls at varied delays
-    with pauses between them. Each chunk goes to xdotool via stdin."""
+    """Type one line with human cadence: per-word key bursts at varied delays
+    with pauses between them."""
     for chunk, delay_ms, pause_s in _human_type_plan(line, rng):
-        await ssh.run(_type_cmd(display_q, delay_ms), input=chunk, check=True)
+        await _emit_runs(ssh, display_q, chunk, delay_ms)
         if pause_s > 0:
             await asyncio.sleep(pause_s)
 
@@ -481,32 +609,35 @@ async def _run_type(
 ) -> None:
     """Type *text* into the VM, one line at a time.
 
+    Characters are sent as explicit ``xdotool key`` events, with consecutive
+    shifted characters (#, :, !, uppercase, …) typed under one *sustained* Shift
+    hold — `xdotool type`'s tightly-coupled auto-Shift races across the Citrix
+    boundary and intermittently drops, turning `#` into `3`, `:` into `;`, `A`
+    into `a` (README Known Issue #7). Non-ASCII characters fall back to `xdotool
+    type` via stdin (keeps the Cyrillic fix, Known Issue #1).
+
     Newlines are sent as explicit ``Return`` key presses rather than typed as a
-    literal LF. In nested / rich-editor contexts (Citrix -> Windows -> Outlook) a
-    literal LF from ``xdotool type`` is delivered as a stray control-character
-    glyph instead of a paragraph break (README Known Issues #2). Splitting on
-    newlines and pressing Return is robust in both terminals and rich editors.
+    literal LF (README Known Issue #2), robust in terminals and rich editors.
 
-    With *human* set, each line is typed at a varied, medium-fast human cadence
-    (see ``_human_type_plan``); *rng* may be supplied for reproducibility,
-    otherwise a fresh ``random.Random`` is used.
+    With *human* set, each line is typed at a varied, lifelike cadence (see
+    ``_human_type_plan``); *rng* may be supplied for reproducibility, otherwise a
+    fresh ``random.Random`` is used.
 
-    Each line's text still goes to xdotool via stdin (--file -), so it never
-    touches the shell.
+    No user text touches the shell: mapped chars become a fixed keysym vocabulary
+    on the command line (validated + quoted); unmapped chars go via stdin.
     """
     # Normalise CRLF / CR so we only split on \n.
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
     segments = normalized.split("\n")
     if rng is None:
         rng = random.Random()
-    type_cmd = _type_cmd(display_q)
     return_cmd = f"DISPLAY={display_q} xdotool key Return"
     for idx, segment in enumerate(segments):
         if segment:
             if human:
                 await _type_line_human(ssh, display_q, segment, rng)
             else:
-                await ssh.run(type_cmd, input=segment, check=True)
+                await _emit_runs(ssh, display_q, segment, TYPE_KEY_DELAY_MS)
         if idx < len(segments) - 1:
             await run_vm_cmd(ssh, return_cmd)
 
@@ -1496,19 +1627,25 @@ async def type_text(
     - Vim mode in status bar (INSERT/NORMAL) = DO NOT type commands
     - No cursor visible = STOP and screenshot first
 
-    By default text is typed fast (10ms between characters) for reliability.
+    Characters are sent as explicit key events, with runs of shifted characters
+    (#, :, !, uppercase, …) typed under one sustained Shift hold so they survive
+    the nested Citrix boundary, where `xdotool type`'s auto-Shift races and
+    intermittently drops (turning `#` into `3`). Non-ASCII falls back to `xdotool
+    type`.
+
     Set *human* to type at a relaxed, lifelike cadence instead: the per-key
     speed varies word-by-word with pauses between words (longer after
     punctuation) and occasional random hesitations, so the rhythm never settles
     into a metronome and looks like a person thinking as they type. Human mode is
-    noticeably slower and makes one keystroke-stream per word — prefer it for
-    realism (chat boxes, demos), keep the default for speed (commands, payloads).
+    noticeably slower — prefer it for realism (chat boxes, demos), keep the
+    default for speed (commands, payloads).
 
     Newlines are sent as explicit Return key presses (not a literal LF), so
     multi-line text produces real line breaks in both terminals and rich editors.
     """
     ssh = ctx.request_context.lifespan_context.ssh  # type: ignore[union-attr]
-    # Text goes to stdin via --file -, never touches the shell
+    # Mapped chars become a fixed keysym vocabulary (validated + quoted); only
+    # unmapped chars go via stdin — no user text touches the shell either way.
     display = shlex.quote(VM_DISPLAY)
     await _run_type(ssh, display, text, human=human)
     # Mask sensitive text in logs (only show length)

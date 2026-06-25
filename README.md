@@ -315,7 +315,7 @@ Projects organize all outputs (screenshots, logs, results, advice) into timestam
 | `get_active_window_info()` | Active window id, title, position & geometry |
 | `scroll(direction, amount)` | Mouse-wheel scroll (up/down/left/right) at cursor |
 | `drag(x1, y1, x2, y2, button)` | Press at start, drag to end, release (select/slider/DnD) |
-| `type_text(text, human)` | Type text (newlines → Return, UTF-8 safe); `human=True` types at a slower, lifelike cadence (varied per-word speed + random pauses) |
+| `type_text(text, human)` | Type text (Shift-safe across Citrix, newlines → Return, UTF-8 safe); `human=True` types at a slower, lifelike cadence (varied per-word speed + random pauses) |
 | `press_keys(keys)` | Press key combo, e.g., `["Ctrl", "L"]` |
 | `key_down(keys)` / `key_up(keys)` | Hold / release a key or modifier (e.g. Shift-click) |
 | `set_clipboard(text)` | Load the VM clipboard (fast insert for big ASCII) |
@@ -618,7 +618,7 @@ mcp-qemu-vm/
 Issues confirmed in real nested-environment use (host → Citrix → Windows → Outlook).
 Each lists the symptom, the root cause, and the current workaround.
 
-**#1 and #2 are fixed in `server.py`.** #3–#6 are inherent limitations of the nested
+**#1, #2 and #7 are fixed in `server.py`.** #3–#6 are inherent limitations of the nested
 environment (Citrix/RDP session policy) or the architecture (SSH lands on the first VM
 layer only) — they can't be fixed in this server, so the workarounds remain the
 recommended approach.
@@ -685,6 +685,25 @@ verify every switch with a screenshot.
 `ssh_execute` lands on the host/first VM only. Commands do **not** reach inner Citrix /
 Windows layers — use UI automation (`type_text`, `press_keys`, `run_actions`) for those.
 See [Best Practices §5](#best-practices-for-llm-automation).
+
+### 7. Shifted characters (`#`, `:`, `!`, uppercase) intermittently lose Shift — FIXED
+
+- **Symptom:** typed shifted characters arrive as their unshifted base —
+  `#`→`3`, `:`→`;`, `!`→`1`, `A`→`a` — *intermittently*. The same text typed
+  twice drops Shift on different characters each time.
+- **Root cause:** a modifier/keypress **race at the Citrix input boundary**, not
+  the keymap. `xdotool type` (and even per-character `shift+<base>` chords)
+  press Shift tightly coupled to the keypress; the inner session sometimes
+  samples the keypress before Shift has registered. Confirmed live by typing
+  into a scratch buffer and reading the screen back (the bare `us` keymap maps
+  `#` correctly, so it's purely timing).
+- **Fix (applied):** `type_text` / the `run_actions` type step now type with
+  explicit key events and hold Shift as a **sustained** modifier across each run
+  of shifted characters — `keydown shift` → short pause → tap the base keys →
+  pause → `keyup shift` — instead of relying on `xdotool type`'s auto-Shift.
+  Consecutive shifted chars share one hold; non-ASCII still falls back to
+  `xdotool type` (Known Issue #1). Tuned by `TYPE_KEY_DELAY_MS`,
+  `SHIFT_HOLD_PRE_S`, `SHIFT_HOLD_POST_S` in `server.py`.
 
 ## Troubleshooting
 
