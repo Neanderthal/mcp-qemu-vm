@@ -1,5 +1,6 @@
 import asyncio
 import datetime as dt
+import functools
 import json
 import os
 import pathlib
@@ -1059,10 +1060,44 @@ async def lifespan(server: FastMCP) -> AsyncIterator[AppContext]:
 
 mcp = FastMCP("QemuVMControl", lifespan=lifespan)
 
+
+def tool(*dargs, **dkwargs):
+    """Register an MCP tool with a uniform error boundary.
+
+    A drop-in for ``@mcp.tool()``. Any exception the tool raises (e.g. an SSH
+    connection failure when the VM is powered off, now possible with LazySSH)
+    is logged to the project log via ``_log_error`` and returned as a readable
+    string instead of crossing the MCP boundary as a raw ``ToolError``. This
+    keeps the "errors as results" MCP contract and the "all tool calls logged"
+    guarantee (``project_read_logs(level_filter="ERROR")``) in one place, so
+    individual tools don't each need their own try/except. ``functools.wraps``
+    preserves the signature FastMCP inspects to build the input schema.
+    """
+
+    def decorator(fn):
+        @functools.wraps(fn)
+        async def wrapper(*args, **kwargs):
+            try:
+                return await fn(*args, **kwargs)
+            except Exception as e:  # noqa: BLE001 - boundary: nothing may escape to the client
+                ctx = kwargs.get("ctx")
+                if ctx is None:
+                    ctx = next((a for a in args if isinstance(a, Context)), None)
+                try:
+                    _log_error(ctx, fn.__name__, str(e))
+                except Exception:  # noqa: BLE001 - logging must never mask the real error
+                    pass
+                return f"Error in {fn.__name__}: {e}"
+
+        return mcp.tool(*dargs, **dkwargs)(wrapper)
+
+    return decorator
+
+
 # ---------- Tools: mouse / keyboard / wait ----------
 
 
-@mcp.tool()
+@tool()
 async def move_mouse(
     x: int,
     y: int,
@@ -1178,7 +1213,7 @@ async def _get_active_window_geometry(
     }
 
 
-@mcp.tool()
+@tool()
 async def get_active_window_info(
     ctx: Context[ServerSession, AppContext] | None = None,
 ) -> str:
@@ -1222,7 +1257,7 @@ async def get_active_window_info(
     return "\n".join(lines)
 
 
-@mcp.tool()
+@tool()
 async def click_in_window(
     x: int,
     y: int,
@@ -1276,7 +1311,7 @@ async def click_in_window(
     return result
 
 
-@mcp.tool()
+@tool()
 async def click(
     button: str = "left",
     count: int = 1,
@@ -1374,7 +1409,7 @@ async def _locate_text(
     return _match_text_boxes(words, query, min_conf), len(words)
 
 
-@mcp.tool()
+@tool()
 async def verify_text(
     query: str,
     region: list[int] | None = None,
@@ -1411,7 +1446,7 @@ async def verify_text(
     return result
 
 
-@mcp.tool()
+@tool()
 async def wait_for_text(
     query: str,
     timeout: float = 10.0,
@@ -1455,7 +1490,7 @@ async def wait_for_text(
     return result
 
 
-@mcp.tool()
+@tool()
 async def type_and_verify(
     text: str,
     expect: str | None = None,
@@ -1520,7 +1555,7 @@ async def type_and_verify(
     return result
 
 
-@mcp.tool()
+@tool()
 async def find_text(
     query: str,
     min_conf: float = 40.0,
@@ -1553,7 +1588,7 @@ async def find_text(
     return _format_matches(query, matches)
 
 
-@mcp.tool()
+@tool()
 async def click_text(
     query: str,
     index: int = 0,
@@ -1606,7 +1641,7 @@ async def click_text(
     return result
 
 
-@mcp.tool()
+@tool()
 async def zoom(
     x: int,
     y: int,
@@ -1660,7 +1695,7 @@ async def zoom(
     )
 
 
-@mcp.tool()
+@tool()
 async def click_zoomed(
     zx: int,
     zy: int,
@@ -1695,7 +1730,7 @@ async def click_zoomed(
     return result
 
 
-@mcp.tool()
+@tool()
 async def mark_screen(
     min_conf: float = 50.0,
     max_marks: int = 80,
@@ -1747,7 +1782,7 @@ async def mark_screen(
     )
 
 
-@mcp.tool()
+@tool()
 async def click_mark(
     n: int,
     button: str = "left",
@@ -1780,7 +1815,7 @@ async def click_mark(
     return result
 
 
-@mcp.tool()
+@tool()
 async def scroll(
     direction: str = "down",
     amount: int = 3,
@@ -1805,7 +1840,7 @@ async def scroll(
     return result
 
 
-@mcp.tool()
+@tool()
 async def drag(
     x1: int,
     y1: int,
@@ -1842,7 +1877,7 @@ async def drag(
     return result
 
 
-@mcp.tool()
+@tool()
 async def type_text(
     text: str,
     human: bool = False,
@@ -1886,7 +1921,7 @@ async def type_text(
     return f"Typed {len(text)} characters ({mode})"
 
 
-@mcp.tool()
+@tool()
 async def set_clipboard(
     text: str,
     ctx: Context[ServerSession, AppContext] | None = None,
@@ -1909,7 +1944,7 @@ async def set_clipboard(
     return f"Clipboard set ({len(text)} chars)"
 
 
-@mcp.tool()
+@tool()
 async def paste(
     text: str | None = None,
     ctx: Context[ServerSession, AppContext] | None = None,
@@ -1935,7 +1970,7 @@ async def paste(
     return f"Pasted{set_note}"
 
 
-@mcp.tool()
+@tool()
 async def press_keys(
     keys: list[str],
     ctx: Context[ServerSession, AppContext] | None = None,
@@ -1963,7 +1998,7 @@ async def press_keys(
     return result
 
 
-@mcp.tool()
+@tool()
 async def key_down(
     keys: list[str],
     ctx: Context[ServerSession, AppContext] | None = None,
@@ -1985,7 +2020,7 @@ async def key_down(
     return f"Holding keys: {keys}"
 
 
-@mcp.tool()
+@tool()
 async def key_up(
     keys: list[str],
     ctx: Context[ServerSession, AppContext] | None = None,
@@ -2036,7 +2071,7 @@ async def _activate_window(
     return f"activated window {wid}: {name}"
 
 
-@mcp.tool()
+@tool()
 async def activate_window(
     title: str | None = None,
     window_id: int | None = None,
@@ -2067,7 +2102,7 @@ async def activate_window(
     return result
 
 
-@mcp.tool()
+@tool()
 async def wait(
     seconds: float,
     ctx: Context[ServerSession, AppContext] | None = None,
@@ -2229,7 +2264,7 @@ ACTION_HANDLERS = {
 }
 
 
-@mcp.tool()
+@tool()
 async def run_actions(
     actions: list[dict],
     ctx: Context[ServerSession, AppContext] | None = None,
@@ -2312,7 +2347,7 @@ async def run_actions(
 # ---------- SSH Tools ----------
 
 
-@mcp.tool()
+@tool()
 async def ssh_execute(
     command: str,
     as_desktop_user: bool = False,
@@ -2390,7 +2425,7 @@ async def ssh_execute(
         return f"Error executing command: {str(e)}"
 
 
-@mcp.tool()
+@tool()
 async def ssh_upload(
     local_path: str,
     remote_path: str,
@@ -2450,7 +2485,7 @@ async def ssh_upload(
         return f"Error uploading file: {str(e)}"
 
 
-@mcp.tool()
+@tool()
 async def ssh_download(
     remote_path: str,
     local_path: str,
@@ -2510,7 +2545,7 @@ async def ssh_download(
         return f"Error downloading file: {str(e)}"
 
 
-@mcp.tool()
+@tool()
 async def ssh_connection_info(
     ctx: Context[ServerSession, AppContext] | None = None,
 ) -> str:
@@ -2560,7 +2595,7 @@ Identity File: {VM_IDENTITY or "Not specified (using password/agent)"}
     return info
 
 
-@mcp.tool()
+@tool()
 async def display_calibration_info(
     recalibrate: bool = False,
     ctx: Context[ServerSession, AppContext] | None = None,
@@ -2656,7 +2691,7 @@ def _log_error(
     project._log(f"ERROR in {tool_name}: {error}", level="ERROR")
 
 
-@mcp.tool()
+@tool()
 async def project_init(
     name: str,
     description: str = "",
@@ -2705,7 +2740,7 @@ Folders created:
 - advice/"""
 
 
-@mcp.tool()
+@tool()
 async def project_info(
     ctx: Context[ServerSession, AppContext] | None = None,
 ) -> str:
@@ -2730,7 +2765,7 @@ Statistics:
 - Log entries: {info["log_entries"]}"""
 
 
-@mcp.tool()
+@tool()
 async def project_log(
     message: str,
     level: str = "INFO",
@@ -2750,7 +2785,7 @@ async def project_log(
     return project.log(message, level)
 
 
-@mcp.tool()
+@tool()
 async def project_read_logs(
     lines: int = 50,
     level_filter: str = "",
@@ -2797,7 +2832,7 @@ async def project_read_logs(
     )
 
 
-@mcp.tool()
+@tool()
 async def project_save_result(
     filename: str,
     content: str,
@@ -2818,7 +2853,7 @@ async def project_save_result(
     return f"Result saved to: {result_path}"
 
 
-@mcp.tool()
+@tool()
 async def project_save_advice(
     title: str,
     content: str,
@@ -2842,7 +2877,7 @@ async def project_save_advice(
     return f"Advice saved: {title}\nPath: {advice_path}"
 
 
-@mcp.tool()
+@tool()
 async def project_read_advice(
     ctx: Context[ServerSession, AppContext] | None = None,
 ) -> str:
@@ -2869,7 +2904,7 @@ async def project_read_advice(
     return output
 
 
-@mcp.tool()
+@tool()
 async def project_list(
     ctx: Context[ServerSession, AppContext] | None = None,
 ) -> str:
@@ -2894,7 +2929,7 @@ async def project_list(
     return "Projects:\n" + "\n".join(projects)
 
 
-@mcp.tool()
+@tool()
 async def project_load(
     project_path: str,
     ctx: Context[ServerSession, AppContext] | None = None,
@@ -2982,7 +3017,7 @@ async def _capture_screenshot(app_ctx: AppContext) -> tuple[pathlib.Path, str]:
     return local_path, sid
 
 
-@mcp.tool()
+@tool()
 async def take_screenshot(
     ctx: Context[ServerSession, AppContext] | None = None,
 ) -> str:
