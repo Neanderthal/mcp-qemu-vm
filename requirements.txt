@@ -1,4 +1,6 @@
-mcp[cli]
+# Require mcp>=2: this server uses the v2 MCPServer API
+# (mcp.server.mcpserver). mcp 1.x had FastMCP under mcp.server.fastmcp.
+mcp[cli]>=2
 asyncssh
 
 # Optional: enables the OCR object-location tools (find_text / click_text).

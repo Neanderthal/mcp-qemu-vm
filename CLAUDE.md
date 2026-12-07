@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-MCP QEMU VM Control — FastMCP server for controlling QEMU VMs via SSH (xdotool, scrot, asyncssh). Single-file app in `server.py`.
+MCP QEMU VM Control — MCP server (mcp v2 `MCPServer`) for controlling QEMU VMs via SSH (xdotool, scrot, asyncssh). Single-file app in `server.py`.
 
 ## Commands
 
@@ -22,4 +22,8 @@ Env vars (or `.env`): `VM_HOST`, `VM_USER`, `VM_PORT`, `VM_DISPLAY`, `VM_IDENTIT
 
 ## Rules
 
-See `.claude/rules/` for detailed rules on architecture, security, and conventions.
+See `.claude/rules/` for detailed rules:
+- `automation-playbook.md` — **how to drive the VM effectively** (layer model, tool selection, verify-don't-trust loop, recovery). Read this before automating the nested Citrix session.
+- `architecture.md` — components and tool categories
+- `mcp-authoring.md` — **how to write/change tools** (`@tool()` error boundary, schema rules, statelessness, spec 2026-07-28). Read before adding or editing a tool.
+- `security.md` — shell-injection / path-traversal / typing safety

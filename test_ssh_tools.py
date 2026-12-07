@@ -34,6 +34,7 @@ from server import (
     _activate_window,
     _build_marks,
     _capture_screenshot,
+    _char_to_key,
     _click_at_cmd,
     _click_cmd,
     _clipboard_set_cmd,
@@ -42,19 +43,26 @@ from server import (
     _human_type_plan,
     _key_event_cmd,
     _keys_cmd,
+    _keyseq_cmd,
     _match_text_boxes,
     _move_cmd,
+    _norm_region,
     _parse_frame_extents,
     _render_marks,
     _run_type,
     _scale_input,
     _scale_output,
     _scroll_cmd,
+    _text_to_runs,
     _type_cmd,
+    _words_in_region,
     _zoom_map,
     _zoom_region,
     get_screenshot,
     run_actions,
+    type_and_verify,
+    verify_text,
+    wait_for_text,
 )
 
 DISPLAY_Q = "':0'"
@@ -250,23 +258,41 @@ def test_drag_cmd_rejects_bad_button():
 
 
 def _type_inputs(ssh):
-    """Text passed to xdotool type, in order (skips key/Return commands)."""
+    """Text passed to xdotool type (the unmapped/non-ASCII fallback), in order."""
     return [inp for cmd, inp in ssh.calls if "xdotool type" in cmd]
 
 
-def test_run_type_single_line_no_return():
+def _key_bursts(ssh):
+    """Each `xdotool key --delay` burst as its list of base keysyms, in order.
+
+    Works for both plain and held-Shift commands (the latter chain `keydown
+    shift; sleep …; xdotool key --delay … ; sleep …; keyup shift`, so we stop at
+    the first `;`). Skips the standalone `xdotool key Return` presses (no --delay).
+    """
+    bursts = []
+    for cmd, _ in ssh.calls:
+        if "xdotool key --delay" in cmd:
+            after = cmd.split("--delay", 1)[1].split(";", 1)[0].strip().split()
+            bursts.append(after[1:])  # drop the delay value, keep the keysyms
+    return bursts
+
+
+def test_run_type_single_line_emits_one_key_burst():
     ssh = FakeSSH()
     asyncio.run(_run_type(ssh, DISPLAY_Q, "hello world"))
-    assert len(ssh.calls) == 1
-    assert ssh.calls[0][1] == "hello world"
-    assert "xdotool type" in ssh.calls[0][0]
+    assert len(ssh.calls) == 1  # one key burst, no Return
+    cmd, inp = ssh.calls[0]
+    assert "xdotool key --delay" in cmd
+    assert inp is None  # mapped chars go on the command line, not stdin
+    assert _key_bursts(ssh) == [
+        ["h", "e", "l", "l", "o", "space", "w", "o", "r", "l", "d"]
+    ]
 
 
 def test_run_type_multiline_presses_return_between_lines():
     ssh = FakeSSH()
     asyncio.run(_run_type(ssh, DISPLAY_Q, "line1\nline2\nline3"))
-    # type line1, Return, type line2, Return, type line3
-    assert _type_inputs(ssh) == ["line1", "line2", "line3"]
+    assert _key_bursts(ssh) == [list("line1"), list("line2"), list("line3")]
     returns = [cmd for cmd, _ in ssh.calls if "xdotool key Return" in cmd]
     assert len(returns) == 2
 
@@ -274,8 +300,8 @@ def test_run_type_multiline_presses_return_between_lines():
 def test_run_type_blank_line_presses_return_without_typing():
     ssh = FakeSSH()
     asyncio.run(_run_type(ssh, DISPLAY_Q, "a\n\nb"))
-    # ["a", "", "b"] -> type a, Return, Return, type b
-    assert _type_inputs(ssh) == ["a", "b"]
+    # ["a", "", "b"] -> key a, Return, Return, key b
+    assert _key_bursts(ssh) == [["a"], ["b"]]
     returns = [cmd for cmd, _ in ssh.calls if "xdotool key Return" in cmd]
     assert len(returns) == 2
 
@@ -284,7 +310,7 @@ def test_run_type_normalizes_crlf_and_cr():
     for text in ("a\r\nb", "a\rb"):
         ssh = FakeSSH()
         asyncio.run(_run_type(ssh, DISPLAY_Q, text))
-        assert _type_inputs(ssh) == ["a", "b"]
+        assert _key_bursts(ssh) == [["a"], ["b"]]
         assert any("xdotool key Return" in cmd for cmd, _ in ssh.calls)
 
 
@@ -292,6 +318,103 @@ def test_run_type_never_sends_literal_newline_to_xdotool():
     ssh = FakeSSH()
     asyncio.run(_run_type(ssh, DISPLAY_Q, "first\nsecond"))
     assert all("\n" not in (inp or "") for _, inp in ssh.calls)
+
+
+# ---------- shifted chars typed under a sustained Shift hold (Issue #5) ----------
+
+
+def _shift_cmds(ssh):
+    """Commands that wrap their key burst in a held Shift (keydown/keyup shift)."""
+    return [
+        cmd
+        for cmd, _ in ssh.calls
+        if "keydown shift" in cmd and "keyup shift" in cmd
+    ]
+
+
+def test_run_type_shifted_run_held_under_one_shift():
+    ssh = FakeSSH()
+    asyncio.run(_run_type(ssh, DISPLAY_Q, "C#:"))
+    # C, #, : are all shifted & consecutive -> one held-Shift burst of base keys
+    assert _key_bursts(ssh) == [["c", "3", "semicolon"]]
+    held = _shift_cmds(ssh)
+    assert len(held) == 1
+    assert "xdotool keydown shift" in held[0]
+    assert "xdotool keyup shift" in held[0]
+
+
+def test_run_type_groups_by_shift_state_minimizing_toggles():
+    ssh = FakeSSH()
+    asyncio.run(_run_type(ssh, DISPLAY_Q, "Ab"))
+    # 'A' shifted, 'b' plain -> two runs: one held-Shift, one plain
+    assert _key_bursts(ssh) == [["a"], ["b"]]
+    assert len(_shift_cmds(ssh)) == 1  # only the 'A' run holds Shift
+
+
+def test_run_type_unmapped_chars_fall_back_to_type():
+    ssh = FakeSSH()
+    asyncio.run(_run_type(ssh, DISPLAY_Q, "Привет"))
+    type_calls = [(cmd, inp) for cmd, inp in ssh.calls if "xdotool type" in cmd]
+    assert len(type_calls) == 1
+    assert type_calls[0][1] == "Привет"  # whole word via stdin
+    assert _key_bursts(ssh) == []  # nothing went through the key path
+
+
+def test_run_type_mixed_ascii_and_unmapped_splits_runs_in_order():
+    ssh = FakeSSH()
+    asyncio.run(_run_type(ssh, DISPLAY_Q, "ab Привет"))
+    # "ab " is mapped (plain key burst); "Привет" is unmapped (type fallback)
+    assert _key_bursts(ssh) == [["a", "b", "space"]]
+    assert _type_inputs(ssh) == ["Привет"]
+
+
+def test_char_to_key_maps_base_and_shift_level():
+    assert _char_to_key("a") == ("a", False)
+    assert _char_to_key("A") == ("a", True)
+    assert _char_to_key("3") == ("3", False)
+    assert _char_to_key("#") == ("3", True)
+    assert _char_to_key(";") == ("semicolon", False)
+    assert _char_to_key(":") == ("semicolon", True)
+    assert _char_to_key("-") == ("minus", False)
+    assert _char_to_key("_") == ("minus", True)
+    assert _char_to_key(" ") == ("space", False)
+    assert _char_to_key("\t") == ("Tab", False)
+    assert _char_to_key("П") is None  # non-ASCII -> fallback
+
+
+def test_text_to_runs_groups_by_kind_and_orders():
+    assert _text_to_runs("ab#Я!") == [
+        ("plain", ["a", "b"]),
+        ("shift", ["3"]),
+        ("type", "Я"),
+        ("shift", ["1"]),
+    ]
+
+
+def test_keyseq_cmd_plain_is_a_single_key_command():
+    cmd = _keyseq_cmd(DISPLAY_Q, ["3", "a", "space"], 40)
+    assert "xdotool key --delay 40 3 a space" in cmd
+    assert "keydown shift" not in cmd
+
+
+def test_keyseq_cmd_shift_wraps_in_held_shift():
+    cmd = _keyseq_cmd(DISPLAY_Q, ["3"], 40, shift=True)
+    assert "xdotool keydown shift" in cmd
+    assert "xdotool key --delay 40 3" in cmd
+    assert "xdotool keyup shift" in cmd
+    # Shift-down comes before the keys, Shift-up after (so the keys are shifted)
+    down = cmd.index("keydown shift")
+    keys = cmd.index("key --delay")
+    assert down < keys < cmd.index("keyup shift")
+
+
+def test_keyseq_cmd_clamps_delay():
+    assert "--delay 0 " in _keyseq_cmd(DISPLAY_Q, ["a"], -5)
+
+
+def test_keyseq_cmd_rejects_unsafe_keysym():
+    with pytest.raises(ValueError):
+        _keyseq_cmd(DISPLAY_Q, ["a; rm -rf /"], 40)
 
 
 # ---------- human-like typing ----------
@@ -372,12 +495,21 @@ def test_run_type_human_types_per_word_with_varied_delays(monkeypatch):
     monkeypatch.setattr(server.asyncio, "sleep", _no_sleep)
     ssh = FakeSSH()
     asyncio.run(_run_type(ssh, DISPLAY_Q, "one two three", human=True))
-    # one xdotool type call per word, text reconstructs the line
-    type_calls = [(cmd, inp) for cmd, inp in ssh.calls if "xdotool type" in cmd]
-    assert len(type_calls) == 3
-    assert "".join(inp for _, inp in type_calls) == "one two three"
-    # delays vary per word (not all the fixed default)
-    assert any("--delay 10 " not in cmd for cmd, _ in type_calls)
+    # one key burst per word, combos reconstruct each chunk (with its space)
+    bursts = _key_bursts(ssh)
+    assert bursts == [
+        ["o", "n", "e", "space"],
+        ["t", "w", "o", "space"],
+        ["t", "h", "r", "e", "e"],
+    ]
+    # human delays are in the slow band (never the fast default of 12)
+    delays = [
+        int(cmd.split("--delay", 1)[1].split()[0])
+        for cmd, _ in ssh.calls
+        if "xdotool key --delay" in cmd
+    ]
+    lo, hi = server.HUMAN_KEY_DELAY_MS
+    assert all(lo <= d <= hi for d in delays)
 
 
 def test_run_type_human_presses_return_between_lines(monkeypatch):
@@ -400,9 +532,8 @@ def test_act_type_text_passes_human_flag(monkeypatch):
     ssh = FakeSSH()
     action = {"text": "hi there", "human": True}
     asyncio.run(_act_type_text(FakeApp(ssh), DISPLAY_Q, action))
-    type_calls = [cmd for cmd, _ in ssh.calls if "xdotool type" in cmd]
-    # two words -> two per-word type calls (human cadence engaged)
-    assert len(type_calls) == 2
+    # two words -> two per-word key bursts (human cadence engaged)
+    assert len(_key_bursts(ssh)) == 2
 
 
 # ---------- run_actions batch dispatch (ACTION_HANDLERS registry) ----------
@@ -905,6 +1036,122 @@ def test_render_marks_returns_same_size_png():
     out_bytes = _render_marks(buf.getvalue(), marks)
     out = Image.open(io.BytesIO(out_bytes))
     assert out.size == (200, 100)
+
+
+# ---------- self-verifying actions (verify / wait_for / type_and_verify) ----------
+
+
+def _word(text, left=0, top=0, w=20, h=10, conf=90, line=0):
+    return {
+        "text": text, "conf": conf, "left": left, "top": top,
+        "width": w, "height": h, "line": line,
+    }
+
+
+def _patch_ocr(monkeypatch, words_or_fn):
+    """Stub the screen-grab + OCR so the verify tools see canned words.
+
+    *words_or_fn* is either a fixed word list or a callable(png)->words (to vary
+    results across polls). asyncio.sleep is also neutralised.
+    """
+    async def _fake_grab(_ssh):
+        return b""
+
+    async def _no_sleep(_):
+        return None
+
+    monkeypatch.setattr(server, "_grab_png", _fake_grab)
+    monkeypatch.setattr(server.asyncio, "sleep", _no_sleep)
+    if callable(words_or_fn):
+        monkeypatch.setattr(server, "_ocr_words", words_or_fn)
+    else:
+        monkeypatch.setattr(server, "_ocr_words", lambda _png: list(words_or_fn))
+
+
+def test_norm_region_validates_shape():
+    assert _norm_region(None) is None
+    assert _norm_region([1, 2, 3, 4]) == [1, 2, 3, 4]
+    with pytest.raises(ValueError):
+        _norm_region([1, 2, 3])
+
+
+def test_words_in_region_filters_by_center():
+    words = [_word("in", left=0, top=0), _word("out", left=100, top=0)]
+    assert _norm_region([0, 0, 50, 50]) == [0, 0, 50, 50]
+    kept = _words_in_region(words, [0, 0, 50, 50])
+    assert [w["text"] for w in kept] == ["in"]
+    assert _words_in_region(words, None) == words  # no restriction
+
+
+def test_verify_text_pass_and_fail(monkeypatch):
+    _patch_ocr(monkeypatch, [_word("INSERT")])
+    ctx = FakeCtx(FakeApp(FakeSSH()))
+    assert asyncio.run(verify_text("INSERT", ctx=ctx)).startswith("PASS")
+    assert asyncio.run(verify_text("NORMAL", ctx=ctx)).startswith("FAIL")
+
+
+def test_verify_text_region_restricts_match(monkeypatch):
+    _patch_ocr(monkeypatch, [_word("OK", left=100, top=0)])  # center (110, 5)
+    ctx = FakeCtx(FakeApp(FakeSSH()))
+    assert asyncio.run(verify_text("OK", ctx=ctx)).startswith("PASS")
+    out = asyncio.run(verify_text("OK", region=[0, 0, 50, 50], ctx=ctx))
+    assert out.startswith("FAIL")  # the only "OK" is outside the region
+
+
+def test_wait_for_text_found_after_some_polls(monkeypatch):
+    calls = {"n": 0}
+
+    def fake_ocr(_png):
+        calls["n"] += 1
+        return [_word("Ready")] if calls["n"] >= 3 else []
+
+    _patch_ocr(monkeypatch, fake_ocr)
+    ctx = FakeCtx(FakeApp(FakeSSH()))
+    out = asyncio.run(wait_for_text("Ready", timeout=5, interval=0.5, ctx=ctx))
+    assert out.startswith("Found")
+    assert calls["n"] == 3  # polled until it appeared
+
+
+def test_wait_for_text_times_out(monkeypatch):
+    _patch_ocr(monkeypatch, [])  # never appears
+    ctx = FakeCtx(FakeApp(FakeSSH()))
+    out = asyncio.run(wait_for_text("Nope", timeout=1, interval=0.5, ctx=ctx))
+    assert out.startswith("TIMEOUT")
+
+
+def test_type_and_verify_pass_types_via_key_events(monkeypatch):
+    _patch_ocr(monkeypatch, [_word("hello")])
+    ssh = FakeSSH()
+    out = asyncio.run(type_and_verify("hello", ctx=FakeCtx(FakeApp(ssh))))
+    assert out.startswith("PASS")
+    assert any("xdotool key --delay" in c for c in _cmds(ssh))
+
+
+def test_type_and_verify_fail_no_retry_without_clear(monkeypatch):
+    _patch_ocr(monkeypatch, [_word("world")])  # never matches "hello"
+    ctx = FakeCtx(FakeApp(FakeSSH()))
+    # retries requested but no clear_first -> capped at a single attempt
+    out = asyncio.run(type_and_verify("hello", retries=3, ctx=ctx))
+    assert out.startswith("FAIL")
+    assert "1 attempt" in out
+
+
+def test_type_and_verify_retries_with_clear_first(monkeypatch):
+    calls = {"n": 0}
+
+    def fake_ocr(_png):
+        calls["n"] += 1
+        return [_word("hi")] if calls["n"] >= 2 else []
+
+    _patch_ocr(monkeypatch, fake_ocr)
+    ssh = FakeSSH()
+    ctx = FakeCtx(FakeApp(ssh))
+    out = asyncio.run(
+        type_and_verify("hi", clear_first=["Ctrl", "a"], retries=2, ctx=ctx)
+    )
+    assert out.startswith("PASS")
+    assert "attempt 2/3" in out
+    assert any("ctrl+a" in c for c in _cmds(ssh))  # field cleared before retyping
 
 
 async def check_connection() -> bool:

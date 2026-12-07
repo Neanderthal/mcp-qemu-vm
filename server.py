@@ -1,5 +1,6 @@
 import asyncio
 import datetime as dt
+import functools
 import json
 import os
 import pathlib
@@ -10,10 +11,10 @@ import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from typing import Any
 
 import asyncssh
-from mcp.server.fastmcp import Context, FastMCP
-from mcp.server.session import ServerSession
+from mcp.server.mcpserver import Context, MCPServer
 
 # ---------- Config ----------
 VM_HOST = os.getenv("VM_HOST", "192.168.122.79")
@@ -27,7 +28,9 @@ VM_DESKTOP_USER = os.getenv("VM_DESKTOP_USER", "")  # if different from VM_USER
 # multi-byte sequence". Forcing LC_ALL here makes type_text work for non-ASCII.
 VM_LOCALE = os.getenv("VM_LOCALE", "C.UTF-8")
 
-PROJECTS_DIR = pathlib.Path("data/projects")
+_SERVER_DIR = pathlib.Path(__file__).resolve().parent
+_DEFAULT_PROJECTS_DIR = _SERVER_DIR / "data" / "projects"
+PROJECTS_DIR = pathlib.Path(os.getenv("QEMU_VM_DATA_DIR", _DEFAULT_PROJECTS_DIR))
 PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
 
 # Every legitimate xdotool key name (Return, BackSpace, Ctrl, F12, KP_Enter, space)
@@ -67,6 +70,114 @@ def _type_cmd(display_q: str, delay_ms: int = 10) -> str:
     return (
         f"LC_ALL={shlex.quote(VM_LOCALE)} DISPLAY={display_q} "
         f"xdotool type --delay {delay} --clearmodifiers --file -"
+    )
+
+
+# ---------- character -> xdotool key event ----------
+# `xdotool type` produces a shifted character (#, :, !, uppercase, …) by
+# auto-pressing Shift tightly coupled to the keypress. Across the Citrix input
+# boundary that coupling RACES: the inner session intermittently samples the
+# keypress before Shift registers, so `#` arrives as `3`, `:` as `;`, `A` as `a`
+# (confirmed live 2026-06-25 — the same input flipped between runs). Per-char
+# `shift+<base>` chords race the SAME way at speed. What survives is holding
+# Shift as a *sustained* modifier: press Shift, pause so the inner session
+# registers it, tap the base keys, release. So we group consecutive characters by
+# shift state and type each group with one held Shift; unmapped chars (non-ASCII)
+# fall back to `xdotool type` (keeps the Cyrillic fix, README Known Issue #1).
+# The keysym vocabulary is fixed — no user text reaches the shell.
+TYPE_KEY_DELAY_MS = 40  # inter-key delay for the non-human (fast) key path
+SHIFT_HOLD_PRE_S = 0.1  # pause after Shift-down so Citrix registers it before keys
+SHIFT_HOLD_POST_S = 0.05  # pause before Shift-up so the last key lands shifted
+
+_UNSHIFTED_PUNCT = {
+    "`": "grave", "-": "minus", "=": "equal", "[": "bracketleft",
+    "]": "bracketright", "\\": "backslash", ";": "semicolon",
+    "'": "apostrophe", ",": "comma", ".": "period", "/": "slash",
+}
+_SHIFTED_PUNCT = {
+    "~": "grave", "!": "1", "@": "2", "#": "3", "$": "4", "%": "5",
+    "^": "6", "&": "7", "*": "8", "(": "9", ")": "0", "_": "minus",
+    "+": "equal", "{": "bracketleft", "}": "bracketright", "|": "backslash",
+    ":": "semicolon", '"': "apostrophe", "<": "comma", ">": "period", "?": "slash",
+}
+_VALID_KEYSYM = re.compile(r"^[A-Za-z0-9_]+$")
+
+
+def _char_to_key(ch: str) -> tuple[str, bool] | None:
+    """Map one character to ``(base_keysym, needs_shift)`` on the US keymap, or
+    None if we don't know it (caller falls back to `xdotool type`)."""
+    if ch == " ":
+        return ("space", False)
+    if ch == "\t":
+        return ("Tab", False)
+    if "a" <= ch <= "z" or "0" <= ch <= "9":
+        return (ch, False)
+    if "A" <= ch <= "Z":
+        return (ch.lower(), True)
+    if ch in _UNSHIFTED_PUNCT:
+        return (_UNSHIFTED_PUNCT[ch], False)
+    if ch in _SHIFTED_PUNCT:
+        return (_SHIFTED_PUNCT[ch], True)
+    return None
+
+
+def _text_to_runs(text: str) -> list[tuple[str, list[str] | str]]:
+    """Split *text* into ordered runs. Each run is one of:
+    ``("plain", [base, ...])``  unshifted keys, sent as one `xdotool key`;
+    ``("shift", [base, ...])``  shifted keys, sent under one held Shift;
+    ``("type", substring)``     unmapped (non-ASCII) chars, sent via `type` stdin.
+    Consecutive characters of the same kind are grouped so Shift is toggled as
+    little as possible. The runs reproduce *text* exactly."""
+    runs: list[tuple[str, list[str] | str]] = []
+    kind: str | None = None
+    buf: list[str] = []
+
+    def flush() -> None:
+        nonlocal kind, buf
+        if not buf or kind is None:
+            return
+        runs.append((kind, list(buf) if kind in ("plain", "shift") else "".join(buf)))
+        buf = []
+
+    for ch in text:
+        key = _char_to_key(ch)
+        if key is None:
+            nkind, item = "type", ch
+        else:
+            base, needs_shift = key
+            nkind, item = ("shift" if needs_shift else "plain"), base
+        if nkind != kind:
+            flush()
+            kind = nkind
+        buf.append(item)
+    flush()
+    return runs
+
+
+def _keyseq_cmd(
+    display_q: str,
+    bases: list[str],
+    delay_ms: int = TYPE_KEY_DELAY_MS,
+    shift: bool = False,
+) -> str:
+    """Build a command that taps each base keysym in order. With *shift*, the
+    whole run is wrapped in a sustained Shift hold (keydown → pause → keys →
+    pause → keyup) so shifted characters survive the Citrix race. Base keysyms
+    come from the fixed `_char_to_key` vocabulary; each is validated and
+    shlex-quoted so no shell metacharacters can slip through."""
+    delay = max(0, int(delay_ms))
+    for b in bases:
+        if not _VALID_KEYSYM.match(b):
+            raise ValueError(f"unsafe keysym: {b!r}")
+    seq = " ".join(shlex.quote(b) for b in bases)
+    keys = f"DISPLAY={display_q} xdotool key --delay {delay} {seq}"
+    if not shift:
+        return keys
+    # `;` (not `&&`) so Shift is always released even if the key tap errors.
+    return (
+        f"DISPLAY={display_q} xdotool keydown shift; sleep {SHIFT_HOLD_PRE_S}; "
+        f"{keys}; sleep {SHIFT_HOLD_POST_S}; "
+        f"DISPLAY={display_q} xdotool keyup shift"
     )
 
 
@@ -350,9 +461,44 @@ class ZoomRegion:
     scale: float  # magnification factor
 
 
+class LazySSH:
+    """Lazy wrapper around asyncssh.SSHClientConnection so MCP server startup
+    succeeds even when the VM is powered off, and connects on first SSH command."""
+
+    def __init__(self, app_ctx: "AppContext") -> None:
+        self._app_ctx = app_ctx
+        self._conn: asyncssh.SSHClientConnection | None = None
+
+    async def _get(self) -> asyncssh.SSHClientConnection:
+        if self._conn is not None:
+            is_closed = getattr(self._conn, "is_closed", None)
+            if callable(is_closed) and is_closed():
+                self._conn = None
+        if self._conn is None:
+            self._conn = await connect_ssh()
+            self._app_ctx.calibration = await _calibrate_display(self._conn)
+        return self._conn
+
+    async def run(self, *args, **kwargs):
+        conn = await self._get()
+        return await conn.run(*args, **kwargs)
+
+    @asynccontextmanager
+    async def start_sftp_client(self):
+        conn = await self._get()
+        async with conn.start_sftp_client() as sftp:
+            yield sftp
+
+    async def close(self) -> None:
+        if self._conn is not None:
+            self._conn.close()
+            await self._conn.wait_closed()
+            self._conn = None
+
+
 @dataclass
 class AppContext:
-    ssh: asyncssh.SSHClientConnection
+    ssh: asyncssh.SSHClientConnection | LazySSH
     calibration: DisplayCalibration
     project: Project | None = None
     last_zoom: ZoomRegion | None = None  # set by zoom(), used by click_zoomed()
@@ -458,16 +604,36 @@ def _human_type_plan(line: str, rng: random.Random) -> list[tuple[str, int, floa
     return plan
 
 
+async def _emit_runs(
+    ssh: asyncssh.SSHClientConnection,
+    display_q: str,
+    text: str,
+    delay_ms: int,
+) -> None:
+    """Type *text* (newline-free) as explicit key events, falling back to
+    `xdotool type` for any unmapped (non-ASCII) characters. Mapped runs go via
+    `xdotool key` so shifted chars hold Shift as a discrete chord and survive the
+    Citrix boundary (see _char_to_combo); unmapped runs go via stdin."""
+    for kind, payload in _text_to_runs(text):
+        if kind == "type":  # unmapped chars: stdin path keeps the Cyrillic fix
+            assert isinstance(payload, str)
+            await ssh.run(_type_cmd(display_q, delay_ms), input=payload, check=True)
+        else:  # "plain" or "shift": explicit key events (Shift held for "shift")
+            assert isinstance(payload, list)
+            cmd = _keyseq_cmd(display_q, payload, delay_ms, shift=(kind == "shift"))
+            await ssh.run(cmd, check=True)
+
+
 async def _type_line_human(
     ssh: asyncssh.SSHClientConnection,
     display_q: str,
     line: str,
     rng: random.Random,
 ) -> None:
-    """Type one line with human cadence: per-word xdotool calls at varied delays
-    with pauses between them. Each chunk goes to xdotool via stdin."""
+    """Type one line with human cadence: per-word key bursts at varied delays
+    with pauses between them."""
     for chunk, delay_ms, pause_s in _human_type_plan(line, rng):
-        await ssh.run(_type_cmd(display_q, delay_ms), input=chunk, check=True)
+        await _emit_runs(ssh, display_q, chunk, delay_ms)
         if pause_s > 0:
             await asyncio.sleep(pause_s)
 
@@ -481,32 +647,35 @@ async def _run_type(
 ) -> None:
     """Type *text* into the VM, one line at a time.
 
+    Characters are sent as explicit ``xdotool key`` events, with consecutive
+    shifted characters (#, :, !, uppercase, …) typed under one *sustained* Shift
+    hold — `xdotool type`'s tightly-coupled auto-Shift races across the Citrix
+    boundary and intermittently drops, turning `#` into `3`, `:` into `;`, `A`
+    into `a` (README Known Issue #7). Non-ASCII characters fall back to `xdotool
+    type` via stdin (keeps the Cyrillic fix, Known Issue #1).
+
     Newlines are sent as explicit ``Return`` key presses rather than typed as a
-    literal LF. In nested / rich-editor contexts (Citrix -> Windows -> Outlook) a
-    literal LF from ``xdotool type`` is delivered as a stray control-character
-    glyph instead of a paragraph break (README Known Issues #2). Splitting on
-    newlines and pressing Return is robust in both terminals and rich editors.
+    literal LF (README Known Issue #2), robust in terminals and rich editors.
 
-    With *human* set, each line is typed at a varied, medium-fast human cadence
-    (see ``_human_type_plan``); *rng* may be supplied for reproducibility,
-    otherwise a fresh ``random.Random`` is used.
+    With *human* set, each line is typed at a varied, lifelike cadence (see
+    ``_human_type_plan``); *rng* may be supplied for reproducibility, otherwise a
+    fresh ``random.Random`` is used.
 
-    Each line's text still goes to xdotool via stdin (--file -), so it never
-    touches the shell.
+    No user text touches the shell: mapped chars become a fixed keysym vocabulary
+    on the command line (validated + quoted); unmapped chars go via stdin.
     """
     # Normalise CRLF / CR so we only split on \n.
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
     segments = normalized.split("\n")
     if rng is None:
         rng = random.Random()
-    type_cmd = _type_cmd(display_q)
     return_cmd = f"DISPLAY={display_q} xdotool key Return"
     for idx, segment in enumerate(segments):
         if segment:
             if human:
                 await _type_line_human(ssh, display_q, segment, rng)
             else:
-                await ssh.run(type_cmd, input=segment, check=True)
+                await _emit_runs(ssh, display_q, segment, TYPE_KEY_DELAY_MS)
         if idx < len(segments) - 1:
             await run_vm_cmd(ssh, return_cmd)
 
@@ -876,27 +1045,64 @@ def _scale_output(cal: DisplayCalibration, x: int, y: int) -> tuple[int, int]:
 
 
 @asynccontextmanager
-async def lifespan(server: FastMCP) -> AsyncIterator[AppContext]:
-    ssh = await connect_ssh()
-    calibration = await _calibrate_display(ssh)
+async def lifespan(server: MCPServer) -> AsyncIterator[AppContext]:
+    app_ctx = AppContext(
+        ssh=None,  # type: ignore[arg-type]
+        calibration=DisplayCalibration(0, 0, 0, 0, 1.0, 1.0),
+    )
+    lazy_ssh = LazySSH(app_ctx)
+    app_ctx.ssh = lazy_ssh
     try:
-        yield AppContext(ssh=ssh, calibration=calibration)
+        yield app_ctx
     finally:
-        ssh.close()
-        await ssh.wait_closed()
+        await lazy_ssh.close()
 
 
-mcp = FastMCP("QemuVMControl", lifespan=lifespan)
+mcp = MCPServer("QemuVMControl", lifespan=lifespan)
+
+
+def tool(*dargs, **dkwargs):
+    """Register an MCP tool with a uniform error boundary.
+
+    A drop-in for ``@mcp.tool()``. Any exception the tool raises (e.g. an SSH
+    connection failure when the VM is powered off, now possible with LazySSH)
+    is logged to the project log via ``_log_error`` and returned as a readable
+    string instead of crossing the MCP boundary as a raw ``ToolError``. This
+    keeps the "errors as results" MCP contract and the "all tool calls logged"
+    guarantee (``project_read_logs(level_filter="ERROR")``) in one place, so
+    individual tools don't each need their own try/except. ``functools.wraps``
+    preserves the signature MCPServer inspects to build the input schema.
+    """
+
+    def decorator(fn):
+        @functools.wraps(fn)
+        async def wrapper(*args, **kwargs):
+            try:
+                return await fn(*args, **kwargs)
+            except Exception as e:  # noqa: BLE001 - boundary: nothing may escape to the client
+                ctx = kwargs.get("ctx")
+                if ctx is None:
+                    ctx = next((a for a in args if isinstance(a, Context)), None)
+                try:
+                    _log_error(ctx, fn.__name__, str(e))
+                except Exception:  # noqa: BLE001 - logging must never mask the real error
+                    pass
+                return f"Error in {fn.__name__}: {e}"
+
+        return mcp.tool(*dargs, **dkwargs)(wrapper)
+
+    return decorator
+
 
 # ---------- Tools: mouse / keyboard / wait ----------
 
 
-@mcp.tool()
+@tool()
 async def move_mouse(
     x: int,
     y: int,
     mode: str = "absolute",
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Move the mouse cursor.
@@ -1007,9 +1213,9 @@ async def _get_active_window_geometry(
     }
 
 
-@mcp.tool()
+@tool()
 async def get_active_window_info(
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Get geometry and frame information about the currently focused window.
@@ -1051,13 +1257,13 @@ async def get_active_window_info(
     return "\n".join(lines)
 
 
-@mcp.tool()
+@tool()
 async def click_in_window(
     x: int,
     y: int,
     button: str = "left",
     count: int = 1,
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Click at coordinates relative to the active window's client area.
@@ -1105,13 +1311,13 @@ async def click_in_window(
     return result
 
 
-@mcp.tool()
+@tool()
 async def click(
     button: str = "left",
     count: int = 1,
     x: int | None = None,
     y: int | None = None,
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Click a mouse button, optionally moving to an absolute point first.
@@ -1158,11 +1364,202 @@ def _format_matches(query: str, matches: list[dict]) -> str:
     return f"Found {len(matches)} match(es) for {query!r}:\n" + "\n".join(lines)
 
 
-@mcp.tool()
+# ---------- self-verifying actions ----------
+# Inside Citrix the only way to confirm an action landed is to read pixels back
+# (exit codes lie — see README Known Issues #4/#5). These helpers reuse the OCR
+# pipeline to turn "did it work?" into a real check: verify_text (assert now),
+# wait_for_text (poll through a slow redraw), type_and_verify (type then confirm).
+
+
+def _norm_region(region: list[int] | None) -> list[int] | None:
+    """Validate an optional ``[x, y, width, height]`` screenshot-space region."""
+    if region is None:
+        return None
+    if len(region) != 4:
+        raise ValueError("region must be [x, y, width, height]")
+    return [int(v) for v in region]
+
+
+def _words_in_region(words: list[dict], region: list[int] | None) -> list[dict]:
+    """Keep only words whose box center lies inside *region* (screenshot-space).
+    None means no restriction. Pure/unit-testable."""
+    if region is None:
+        return words
+    x, y, w, h = region
+    x2, y2 = x + w, y + h
+    return [
+        word
+        for word in words
+        if x <= word["left"] + word["width"] // 2 <= x2
+        and y <= word["top"] + word["height"] // 2 <= y2
+    ]
+
+
+async def _locate_text(
+    ssh: asyncssh.SSHClientConnection,
+    query: str,
+    min_conf: float,
+    region: list[int] | None,
+) -> tuple[list[dict], int]:
+    """Screenshot → OCR → match *query* (optionally restricted to *region*).
+    Returns ``(matches, n_words_searched)``. Shared by the verify tools."""
+    png = await _grab_png(ssh)
+    words = await asyncio.to_thread(_ocr_words, png)
+    words = _words_in_region(words, region)
+    return _match_text_boxes(words, query, min_conf), len(words)
+
+
+@tool()
+async def verify_text(
+    query: str,
+    region: list[int] | None = None,
+    min_conf: float = 40.0,
+    ctx: Context[AppContext, Any] | None = None,
+) -> str:
+    """
+    Check whether *query* text is currently visible on screen (OCR). Returns
+    PASS/FAIL — the building block for self-verifying automation.
+
+    Use it to confirm an action actually landed instead of trusting it: after a
+    click, after a window switch, after typing. In nested Citrix sessions exit
+    codes and "no error" mean nothing — only the pixels are ground truth.
+
+    Args:
+        query: Visible text that should be present (e.g. "Saved", "INSERT").
+        region: Optional [x, y, width, height] in screenshot-space to restrict
+            the search (e.g. a status bar) — cuts false positives.
+        min_conf: Minimum OCR confidence 0-100 (default 40).
+    """
+    app_ctx = ctx.request_context.lifespan_context  # type: ignore[union-attr]
+    region = _norm_region(region)
+    matches, nwords = await _locate_text(app_ctx.ssh, query, min_conf, region)
+    scope = " in region" if region else ""
+    if matches:
+        m = matches[0]
+        result = (
+            f"PASS: {query!r} visible ({len(matches)} match(es); "
+            f"first ({m['cx']}, {m['cy']}))"
+        )
+    else:
+        result = f"FAIL: {query!r} not visible (OCR'd {nwords} words{scope})"
+    _log_tool_call(ctx, "verify_text", {"query": query}, result)
+    return result
+
+
+@tool()
+async def wait_for_text(
+    query: str,
+    timeout: float = 10.0,
+    interval: float = 0.5,
+    region: list[int] | None = None,
+    min_conf: float = 40.0,
+    ctx: Context[AppContext, Any] | None = None,
+) -> str:
+    """
+    Poll the screen until *query* appears, or *timeout* elapses.
+
+    Use after an action that triggers a slow Citrix redraw (opening a menu,
+    loading a page, running a command) instead of guessing a fixed wait() — it
+    returns as soon as the text shows up, and reports a timeout if it never does.
+
+    Args:
+        query: Visible text to wait for.
+        timeout: Max seconds to wait (default 10).
+        interval: Seconds between screenshot checks (default 0.5).
+        region: Optional [x, y, width, height] to restrict the search.
+        min_conf: Minimum OCR confidence 0-100 (default 40).
+    """
+    app_ctx = ctx.request_context.lifespan_context  # type: ignore[union-attr]
+    region = _norm_region(region)
+    interval = max(0.05, float(interval))
+    checks = max(1, int(float(timeout) / interval) + 1)
+    for i in range(checks):
+        matches, _ = await _locate_text(app_ctx.ssh, query, min_conf, region)
+        if matches:
+            m = matches[0]
+            result = (
+                f"Found {query!r} after ~{i * interval:.1f}s "
+                f"({i + 1} checks) at ({m['cx']}, {m['cy']})"
+            )
+            _log_tool_call(ctx, "wait_for_text", {"query": query}, result)
+            return result
+        if i < checks - 1:
+            await asyncio.sleep(interval)
+    result = f"TIMEOUT: {query!r} not seen in {timeout}s ({checks} checks)"
+    _log_error(ctx, "wait_for_text", result)
+    return result
+
+
+@tool()
+async def type_and_verify(
+    text: str,
+    expect: str | None = None,
+    clear_first: list[str] | None = None,
+    retries: int = 0,
+    settle: float = 0.4,
+    region: list[int] | None = None,
+    human: bool = False,
+    min_conf: float = 40.0,
+    ctx: Context[AppContext, Any] | None = None,
+) -> str:
+    """
+    Type *text*, then confirm it landed by OCR — the self-correcting way to enter
+    text into a flaky nested field.
+
+    After typing, the screen is OCR'd and *expect* (default: *text* itself) must
+    be visible, else it reports FAIL with what OCR saw. For multi-line text, pass
+    a short distinctive single-line *expect* token (the matcher is line-based).
+
+    Retries: only safe if you provide *clear_first* — a key combo that clears the
+    field (e.g. ["Ctrl", "a"] in a single-line box, so typing replaces the
+    selection). Each attempt then clears, types, and re-checks. WITHOUT
+    *clear_first*, retries are skipped (re-typing an uncleared field duplicates).
+    ⚠️ Pick *clear_first* for the actual widget — Ctrl+a means "start of line" in
+    a terminal/vim, not "select all".
+
+    Args:
+        text: The literal text to type (Shift-safe, see type_text).
+        expect: Text to verify is visible afterwards (default: *text*).
+        clear_first: Key combo to clear the field before each attempt (enables retry).
+        retries: Extra attempts after the first (only used if *clear_first* given).
+        settle: Seconds to wait after typing before checking (default 0.4).
+        region: Optional [x, y, width, height] to restrict the verification.
+        human: Type at the slower human cadence (see type_text).
+        min_conf: Minimum OCR confidence 0-100 (default 40).
+    """
+    app_ctx = ctx.request_context.lifespan_context  # type: ignore[union-attr]
+    ssh = app_ctx.ssh
+    region = _norm_region(region)
+    check = expect if expect is not None else text
+    display = shlex.quote(VM_DISPLAY)
+    attempts = (int(retries) + 1) if clear_first else 1
+    last_words = 0
+    for i in range(attempts):
+        if clear_first:
+            await run_vm_cmd(ssh, _keys_cmd(display, clear_first))
+        await _run_type(ssh, display, text, human=human)
+        await asyncio.sleep(max(0.0, float(settle)))
+        matches, last_words = await _locate_text(ssh, check, min_conf, region)
+        if matches:
+            result = (
+                f"PASS: typed and verified {check!r} visible "
+                f"(attempt {i + 1}/{attempts})"
+            )
+            _log_tool_call(ctx, "type_and_verify", {"chars": len(text)}, result)
+            return result
+    result = (
+        f"FAIL: typed {len(text)} chars but {check!r} not visible after "
+        f"{attempts} attempt(s) (OCR'd {last_words} words)"
+    )
+    _log_error(ctx, "type_and_verify", result)
+    return result
+
+
+@tool()
 async def find_text(
     query: str,
     min_conf: float = 40.0,
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Locate on-screen text by OCR — returns exact pixel coordinates, no guessing.
@@ -1191,14 +1588,14 @@ async def find_text(
     return _format_matches(query, matches)
 
 
-@mcp.tool()
+@tool()
 async def click_text(
     query: str,
     index: int = 0,
     button: str = "left",
     count: int = 1,
     min_conf: float = 40.0,
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Find on-screen text by OCR and click its center — precise, no coordinate math.
@@ -1244,14 +1641,14 @@ async def click_text(
     return result
 
 
-@mcp.tool()
+@tool()
 async def zoom(
     x: int,
     y: int,
     width: int = 400,
     height: int = 300,
     scale: float = 3.0,
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Magnify a region of the screen so small/low-contrast detail is legible.
@@ -1298,13 +1695,13 @@ async def zoom(
     )
 
 
-@mcp.tool()
+@tool()
 async def click_zoomed(
     zx: int,
     zy: int,
     button: str = "left",
     count: int = 1,
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Click a point given in the most recent zoom()'s image coordinates.
@@ -1333,11 +1730,11 @@ async def click_zoomed(
     return result
 
 
-@mcp.tool()
+@tool()
 async def mark_screen(
     min_conf: float = 50.0,
     max_marks: int = 80,
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Overlay numbered marks on detected on-screen text — then pick by NUMBER.
@@ -1385,12 +1782,12 @@ async def mark_screen(
     )
 
 
-@mcp.tool()
+@tool()
 async def click_mark(
     n: int,
     button: str = "left",
     count: int = 1,
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Click the element labeled `n` from the most recent mark_screen().
@@ -1418,11 +1815,11 @@ async def click_mark(
     return result
 
 
-@mcp.tool()
+@tool()
 async def scroll(
     direction: str = "down",
     amount: int = 3,
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Scroll the mouse wheel at the current cursor position.
@@ -1443,14 +1840,14 @@ async def scroll(
     return result
 
 
-@mcp.tool()
+@tool()
 async def drag(
     x1: int,
     y1: int,
     x2: int,
     y2: int,
     button: str = "left",
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Press at (x1, y1), drag to (x2, y2), and release — a click-and-drag.
@@ -1480,11 +1877,11 @@ async def drag(
     return result
 
 
-@mcp.tool()
+@tool()
 async def type_text(
     text: str,
     human: bool = False,
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Type literal text into the VM.
@@ -1496,19 +1893,25 @@ async def type_text(
     - Vim mode in status bar (INSERT/NORMAL) = DO NOT type commands
     - No cursor visible = STOP and screenshot first
 
-    By default text is typed fast (10ms between characters) for reliability.
+    Characters are sent as explicit key events, with runs of shifted characters
+    (#, :, !, uppercase, …) typed under one sustained Shift hold so they survive
+    the nested Citrix boundary, where `xdotool type`'s auto-Shift races and
+    intermittently drops (turning `#` into `3`). Non-ASCII falls back to `xdotool
+    type`.
+
     Set *human* to type at a relaxed, lifelike cadence instead: the per-key
     speed varies word-by-word with pauses between words (longer after
     punctuation) and occasional random hesitations, so the rhythm never settles
     into a metronome and looks like a person thinking as they type. Human mode is
-    noticeably slower and makes one keystroke-stream per word — prefer it for
-    realism (chat boxes, demos), keep the default for speed (commands, payloads).
+    noticeably slower — prefer it for realism (chat boxes, demos), keep the
+    default for speed (commands, payloads).
 
     Newlines are sent as explicit Return key presses (not a literal LF), so
     multi-line text produces real line breaks in both terminals and rich editors.
     """
     ssh = ctx.request_context.lifespan_context.ssh  # type: ignore[union-attr]
-    # Text goes to stdin via --file -, never touches the shell
+    # Mapped chars become a fixed keysym vocabulary (validated + quoted); only
+    # unmapped chars go via stdin — no user text touches the shell either way.
     display = shlex.quote(VM_DISPLAY)
     await _run_type(ssh, display, text, human=human)
     # Mask sensitive text in logs (only show length)
@@ -1518,10 +1921,10 @@ async def type_text(
     return f"Typed {len(text)} characters ({mode})"
 
 
-@mcp.tool()
+@tool()
 async def set_clipboard(
     text: str,
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Load the VM clipboard with text (first VM layer's X clipboard).
@@ -1541,10 +1944,10 @@ async def set_clipboard(
     return f"Clipboard set ({len(text)} chars)"
 
 
-@mcp.tool()
+@tool()
 async def paste(
     text: str | None = None,
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Paste with Ctrl+V, optionally setting the clipboard first.
@@ -1567,10 +1970,10 @@ async def paste(
     return f"Pasted{set_note}"
 
 
-@mcp.tool()
+@tool()
 async def press_keys(
     keys: list[str],
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Press key combination, e.g. ["Ctrl", "L"] or ["Alt", "F4"].
@@ -1595,10 +1998,10 @@ async def press_keys(
     return result
 
 
-@mcp.tool()
+@tool()
 async def key_down(
     keys: list[str],
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Hold down a key or modifier combo WITHOUT releasing it.
@@ -1617,10 +2020,10 @@ async def key_down(
     return f"Holding keys: {keys}"
 
 
-@mcp.tool()
+@tool()
 async def key_up(
     keys: list[str],
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Release a key or modifier combo previously held with key_down().
@@ -1668,11 +2071,11 @@ async def _activate_window(
     return f"activated window {wid}: {name}"
 
 
-@mcp.tool()
+@tool()
 async def activate_window(
     title: str | None = None,
     window_id: int | None = None,
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Focus and raise a window by title (substring/regex) or X11 window id.
@@ -1699,10 +2102,10 @@ async def activate_window(
     return result
 
 
-@mcp.tool()
+@tool()
 async def wait(
     seconds: float,
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Sleep/pause for specified seconds.
@@ -1861,10 +2264,10 @@ ACTION_HANDLERS = {
 }
 
 
-@mcp.tool()
+@tool()
 async def run_actions(
     actions: list[dict],
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Execute a sequence of UI actions in one call to reduce latency.
@@ -1944,11 +2347,11 @@ async def run_actions(
 # ---------- SSH Tools ----------
 
 
-@mcp.tool()
+@tool()
 async def ssh_execute(
     command: str,
     as_desktop_user: bool = False,
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Execute an arbitrary shell command on the VM via SSH.
@@ -2022,11 +2425,11 @@ async def ssh_execute(
         return f"Error executing command: {str(e)}"
 
 
-@mcp.tool()
+@tool()
 async def ssh_upload(
     local_path: str,
     remote_path: str,
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Upload a file from the host to the VM via SFTP.
@@ -2082,11 +2485,11 @@ async def ssh_upload(
         return f"Error uploading file: {str(e)}"
 
 
-@mcp.tool()
+@tool()
 async def ssh_download(
     remote_path: str,
     local_path: str,
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Download a file from the VM to the host via SFTP.
@@ -2142,9 +2545,9 @@ async def ssh_download(
         return f"Error downloading file: {str(e)}"
 
 
-@mcp.tool()
+@tool()
 async def ssh_connection_info(
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Get information about the current SSH connection to the VM.
@@ -2192,10 +2595,10 @@ Identity File: {VM_IDENTITY or "Not specified (using password/agent)"}
     return info
 
 
-@mcp.tool()
+@tool()
 async def display_calibration_info(
     recalibrate: bool = False,
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Show current display calibration data (scale factors between xdotool
@@ -2233,7 +2636,7 @@ async def display_calibration_info(
 # ---------- Project Tools ----------
 
 
-def _get_project(ctx: Context[ServerSession, AppContext]) -> Project:
+def _get_project(ctx: Context[AppContext, Any]) -> Project:
     """Get the current project or raise an error if none is active."""
     project = ctx.request_context.lifespan_context.project  # type: ignore[union-attr]
     if project is None:
@@ -2242,7 +2645,7 @@ def _get_project(ctx: Context[ServerSession, AppContext]) -> Project:
 
 
 def _get_project_optional(
-    ctx: Context[ServerSession, AppContext] | None,
+    ctx: Context[AppContext, Any] | None,
 ) -> Project | None:
     """Get the current project if one exists, otherwise None."""
     if ctx is None:
@@ -2251,7 +2654,7 @@ def _get_project_optional(
 
 
 def _log_tool_call(
-    ctx: Context[ServerSession, AppContext] | None,
+    ctx: Context[AppContext, Any] | None,
     tool_name: str,
     params: dict,
     result: str | None = None,
@@ -2279,7 +2682,7 @@ def _log_tool_call(
 
 
 def _log_error(
-    ctx: Context[ServerSession, AppContext] | None, tool_name: str, error: str
+    ctx: Context[AppContext, Any] | None, tool_name: str, error: str
 ) -> None:
     """Log an error to the project log if a project is active."""
     project = _get_project_optional(ctx)
@@ -2288,11 +2691,11 @@ def _log_error(
     project._log(f"ERROR in {tool_name}: {error}", level="ERROR")
 
 
-@mcp.tool()
+@tool()
 async def project_init(
     name: str,
     description: str = "",
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Initialize a new project. MUST be called before screenshots and other operations.
@@ -2337,9 +2740,9 @@ Folders created:
 - advice/"""
 
 
-@mcp.tool()
+@tool()
 async def project_info(
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Get information about the current project.
@@ -2362,11 +2765,11 @@ Statistics:
 - Log entries: {info["log_entries"]}"""
 
 
-@mcp.tool()
+@tool()
 async def project_log(
     message: str,
     level: str = "INFO",
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Add a log entry to the current project.
@@ -2382,11 +2785,11 @@ async def project_log(
     return project.log(message, level)
 
 
-@mcp.tool()
+@tool()
 async def project_read_logs(
     lines: int = 50,
     level_filter: str = "",
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Read the project log file to see what happened.
@@ -2429,11 +2832,11 @@ async def project_read_logs(
     )
 
 
-@mcp.tool()
+@tool()
 async def project_save_result(
     filename: str,
     content: str,
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Save a result file to the current project's results folder.
@@ -2450,11 +2853,11 @@ async def project_save_result(
     return f"Result saved to: {result_path}"
 
 
-@mcp.tool()
+@tool()
 async def project_save_advice(
     title: str,
     content: str,
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Save advice/tips for future LLM sessions working with this project.
@@ -2474,9 +2877,9 @@ async def project_save_advice(
     return f"Advice saved: {title}\nPath: {advice_path}"
 
 
-@mcp.tool()
+@tool()
 async def project_read_advice(
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Read all advice/tips saved for this project.
@@ -2501,9 +2904,9 @@ async def project_read_advice(
     return output
 
 
-@mcp.tool()
+@tool()
 async def project_list(
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     List all existing projects.
@@ -2526,10 +2929,10 @@ async def project_list(
     return "Projects:\n" + "\n".join(projects)
 
 
-@mcp.tool()
+@tool()
 async def project_load(
     project_path: str,
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Load an existing project by its path.
@@ -2614,9 +3017,9 @@ async def _capture_screenshot(app_ctx: AppContext) -> tuple[pathlib.Path, str]:
     return local_path, sid
 
 
-@mcp.tool()
+@tool()
 async def take_screenshot(
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Take a full-screen screenshot and save it to the current project.
