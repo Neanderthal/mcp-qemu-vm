@@ -6,10 +6,13 @@ Guidance for changing `server.py` as an MCP server, current to spec revision
 
 ## SDK and versions
 
-- This server uses **FastMCP bundled in the official `mcp` package** (currently
-  `mcp` 1.26.0), not the standalone `fastmcp` package (now on 4.x, which deleted
-  3.x APIs). Don't mix them. If you ever switch to standalone `fastmcp`, pin the
-  major version — a loose `fastmcp>=3` resolves to 4.x on a fresh machine.
+- This server uses the **v1 FastMCP API bundled in the official `mcp` package**
+  (`from mcp.server.fastmcp import ...`), not the standalone `fastmcp` package.
+- **`mcp` is pinned `<2`** in `requirements.txt` and `pyproject.toml` for a
+  reason: `mcp` 2.x removed `mcp.server.fastmcp` (FastMCP was renamed to
+  `MCPServer`), so a fresh unpinned install pulls 2.x and the server fails to
+  import. Don't loosen the pin without migrating the code. Currently resolves to
+  `mcp` 1.30.
 - Single registration path: `~/.claude/mcp.json` → project `.venv/bin/python`.
   There is no second definition anymore (a duplicate pyenv one was removed).
 

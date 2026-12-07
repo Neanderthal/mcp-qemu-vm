@@ -1,4 +1,6 @@
-mcp[cli]
+# Pin mcp<2: this server uses the v1 FastMCP API (mcp.server.fastmcp).
+# mcp 2.x renamed FastMCP to MCPServer and is a breaking change.
+mcp[cli]<2
 asyncssh
 
 # Optional: enables the OCR object-location tools (find_text / click_text).

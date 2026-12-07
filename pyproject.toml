@@ -8,7 +8,15 @@ license-files = ["LICENSE"]
 authors = [{ name = "Sergey Istomin", email = "sergey.istomin@gmail.com" }]
 dependencies = [
     "asyncssh",
-    "mcp[cli]",
+    "mcp[cli]<2",  # v1 FastMCP API; mcp 2.x renamed FastMCP->MCPServer (breaking)
+]
+
+[dependency-groups]
+dev = [
+    "ruff",
+    "pytest",
+    "pillow",       # OCR object-location tools + their tests
+    "pytesseract",  # OCR; also needs the `tesseract` binary on the host
 ]
 
 [tool.ruff]
