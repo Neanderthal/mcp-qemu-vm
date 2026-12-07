@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-MCP QEMU VM Control — FastMCP server for controlling QEMU VMs via SSH (xdotool, scrot, asyncssh). Single-file app in `server.py`.
+MCP QEMU VM Control — MCP server (mcp v2 `MCPServer`) for controlling QEMU VMs via SSH (xdotool, scrot, asyncssh). Single-file app in `server.py`.
 
 ## Commands
 

@@ -11,10 +11,10 @@ import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from typing import Any
 
 import asyncssh
-from mcp.server.fastmcp import Context, FastMCP
-from mcp.server.session import ServerSession
+from mcp.server.mcpserver import Context, MCPServer
 
 # ---------- Config ----------
 VM_HOST = os.getenv("VM_HOST", "192.168.122.79")
@@ -1045,7 +1045,7 @@ def _scale_output(cal: DisplayCalibration, x: int, y: int) -> tuple[int, int]:
 
 
 @asynccontextmanager
-async def lifespan(server: FastMCP) -> AsyncIterator[AppContext]:
+async def lifespan(server: MCPServer) -> AsyncIterator[AppContext]:
     app_ctx = AppContext(
         ssh=None,  # type: ignore[arg-type]
         calibration=DisplayCalibration(0, 0, 0, 0, 1.0, 1.0),
@@ -1058,7 +1058,7 @@ async def lifespan(server: FastMCP) -> AsyncIterator[AppContext]:
         await lazy_ssh.close()
 
 
-mcp = FastMCP("QemuVMControl", lifespan=lifespan)
+mcp = MCPServer("QemuVMControl", lifespan=lifespan)
 
 
 def tool(*dargs, **dkwargs):
@@ -1071,7 +1071,7 @@ def tool(*dargs, **dkwargs):
     keeps the "errors as results" MCP contract and the "all tool calls logged"
     guarantee (``project_read_logs(level_filter="ERROR")``) in one place, so
     individual tools don't each need their own try/except. ``functools.wraps``
-    preserves the signature FastMCP inspects to build the input schema.
+    preserves the signature MCPServer inspects to build the input schema.
     """
 
     def decorator(fn):
@@ -1102,7 +1102,7 @@ async def move_mouse(
     x: int,
     y: int,
     mode: str = "absolute",
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Move the mouse cursor.
@@ -1215,7 +1215,7 @@ async def _get_active_window_geometry(
 
 @tool()
 async def get_active_window_info(
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Get geometry and frame information about the currently focused window.
@@ -1263,7 +1263,7 @@ async def click_in_window(
     y: int,
     button: str = "left",
     count: int = 1,
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Click at coordinates relative to the active window's client area.
@@ -1317,7 +1317,7 @@ async def click(
     count: int = 1,
     x: int | None = None,
     y: int | None = None,
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Click a mouse button, optionally moving to an absolute point first.
@@ -1414,7 +1414,7 @@ async def verify_text(
     query: str,
     region: list[int] | None = None,
     min_conf: float = 40.0,
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Check whether *query* text is currently visible on screen (OCR). Returns
@@ -1453,7 +1453,7 @@ async def wait_for_text(
     interval: float = 0.5,
     region: list[int] | None = None,
     min_conf: float = 40.0,
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Poll the screen until *query* appears, or *timeout* elapses.
@@ -1500,7 +1500,7 @@ async def type_and_verify(
     region: list[int] | None = None,
     human: bool = False,
     min_conf: float = 40.0,
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Type *text*, then confirm it landed by OCR — the self-correcting way to enter
@@ -1559,7 +1559,7 @@ async def type_and_verify(
 async def find_text(
     query: str,
     min_conf: float = 40.0,
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Locate on-screen text by OCR — returns exact pixel coordinates, no guessing.
@@ -1595,7 +1595,7 @@ async def click_text(
     button: str = "left",
     count: int = 1,
     min_conf: float = 40.0,
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Find on-screen text by OCR and click its center — precise, no coordinate math.
@@ -1648,7 +1648,7 @@ async def zoom(
     width: int = 400,
     height: int = 300,
     scale: float = 3.0,
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Magnify a region of the screen so small/low-contrast detail is legible.
@@ -1701,7 +1701,7 @@ async def click_zoomed(
     zy: int,
     button: str = "left",
     count: int = 1,
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Click a point given in the most recent zoom()'s image coordinates.
@@ -1734,7 +1734,7 @@ async def click_zoomed(
 async def mark_screen(
     min_conf: float = 50.0,
     max_marks: int = 80,
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Overlay numbered marks on detected on-screen text — then pick by NUMBER.
@@ -1787,7 +1787,7 @@ async def click_mark(
     n: int,
     button: str = "left",
     count: int = 1,
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Click the element labeled `n` from the most recent mark_screen().
@@ -1819,7 +1819,7 @@ async def click_mark(
 async def scroll(
     direction: str = "down",
     amount: int = 3,
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Scroll the mouse wheel at the current cursor position.
@@ -1847,7 +1847,7 @@ async def drag(
     x2: int,
     y2: int,
     button: str = "left",
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Press at (x1, y1), drag to (x2, y2), and release — a click-and-drag.
@@ -1881,7 +1881,7 @@ async def drag(
 async def type_text(
     text: str,
     human: bool = False,
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Type literal text into the VM.
@@ -1924,7 +1924,7 @@ async def type_text(
 @tool()
 async def set_clipboard(
     text: str,
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Load the VM clipboard with text (first VM layer's X clipboard).
@@ -1947,7 +1947,7 @@ async def set_clipboard(
 @tool()
 async def paste(
     text: str | None = None,
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Paste with Ctrl+V, optionally setting the clipboard first.
@@ -1973,7 +1973,7 @@ async def paste(
 @tool()
 async def press_keys(
     keys: list[str],
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Press key combination, e.g. ["Ctrl", "L"] or ["Alt", "F4"].
@@ -2001,7 +2001,7 @@ async def press_keys(
 @tool()
 async def key_down(
     keys: list[str],
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Hold down a key or modifier combo WITHOUT releasing it.
@@ -2023,7 +2023,7 @@ async def key_down(
 @tool()
 async def key_up(
     keys: list[str],
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Release a key or modifier combo previously held with key_down().
@@ -2075,7 +2075,7 @@ async def _activate_window(
 async def activate_window(
     title: str | None = None,
     window_id: int | None = None,
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Focus and raise a window by title (substring/regex) or X11 window id.
@@ -2105,7 +2105,7 @@ async def activate_window(
 @tool()
 async def wait(
     seconds: float,
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Sleep/pause for specified seconds.
@@ -2267,7 +2267,7 @@ ACTION_HANDLERS = {
 @tool()
 async def run_actions(
     actions: list[dict],
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Execute a sequence of UI actions in one call to reduce latency.
@@ -2351,7 +2351,7 @@ async def run_actions(
 async def ssh_execute(
     command: str,
     as_desktop_user: bool = False,
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Execute an arbitrary shell command on the VM via SSH.
@@ -2429,7 +2429,7 @@ async def ssh_execute(
 async def ssh_upload(
     local_path: str,
     remote_path: str,
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Upload a file from the host to the VM via SFTP.
@@ -2489,7 +2489,7 @@ async def ssh_upload(
 async def ssh_download(
     remote_path: str,
     local_path: str,
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Download a file from the VM to the host via SFTP.
@@ -2547,7 +2547,7 @@ async def ssh_download(
 
 @tool()
 async def ssh_connection_info(
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Get information about the current SSH connection to the VM.
@@ -2598,7 +2598,7 @@ Identity File: {VM_IDENTITY or "Not specified (using password/agent)"}
 @tool()
 async def display_calibration_info(
     recalibrate: bool = False,
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Show current display calibration data (scale factors between xdotool
@@ -2636,7 +2636,7 @@ async def display_calibration_info(
 # ---------- Project Tools ----------
 
 
-def _get_project(ctx: Context[ServerSession, AppContext]) -> Project:
+def _get_project(ctx: Context[AppContext, Any]) -> Project:
     """Get the current project or raise an error if none is active."""
     project = ctx.request_context.lifespan_context.project  # type: ignore[union-attr]
     if project is None:
@@ -2645,7 +2645,7 @@ def _get_project(ctx: Context[ServerSession, AppContext]) -> Project:
 
 
 def _get_project_optional(
-    ctx: Context[ServerSession, AppContext] | None,
+    ctx: Context[AppContext, Any] | None,
 ) -> Project | None:
     """Get the current project if one exists, otherwise None."""
     if ctx is None:
@@ -2654,7 +2654,7 @@ def _get_project_optional(
 
 
 def _log_tool_call(
-    ctx: Context[ServerSession, AppContext] | None,
+    ctx: Context[AppContext, Any] | None,
     tool_name: str,
     params: dict,
     result: str | None = None,
@@ -2682,7 +2682,7 @@ def _log_tool_call(
 
 
 def _log_error(
-    ctx: Context[ServerSession, AppContext] | None, tool_name: str, error: str
+    ctx: Context[AppContext, Any] | None, tool_name: str, error: str
 ) -> None:
     """Log an error to the project log if a project is active."""
     project = _get_project_optional(ctx)
@@ -2695,7 +2695,7 @@ def _log_error(
 async def project_init(
     name: str,
     description: str = "",
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Initialize a new project. MUST be called before screenshots and other operations.
@@ -2742,7 +2742,7 @@ Folders created:
 
 @tool()
 async def project_info(
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Get information about the current project.
@@ -2769,7 +2769,7 @@ Statistics:
 async def project_log(
     message: str,
     level: str = "INFO",
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Add a log entry to the current project.
@@ -2789,7 +2789,7 @@ async def project_log(
 async def project_read_logs(
     lines: int = 50,
     level_filter: str = "",
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Read the project log file to see what happened.
@@ -2836,7 +2836,7 @@ async def project_read_logs(
 async def project_save_result(
     filename: str,
     content: str,
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Save a result file to the current project's results folder.
@@ -2857,7 +2857,7 @@ async def project_save_result(
 async def project_save_advice(
     title: str,
     content: str,
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Save advice/tips for future LLM sessions working with this project.
@@ -2879,7 +2879,7 @@ async def project_save_advice(
 
 @tool()
 async def project_read_advice(
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Read all advice/tips saved for this project.
@@ -2906,7 +2906,7 @@ async def project_read_advice(
 
 @tool()
 async def project_list(
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     List all existing projects.
@@ -2932,7 +2932,7 @@ async def project_list(
 @tool()
 async def project_load(
     project_path: str,
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Load an existing project by its path.
@@ -3019,7 +3019,7 @@ async def _capture_screenshot(app_ctx: AppContext) -> tuple[pathlib.Path, str]:
 
 @tool()
 async def take_screenshot(
-    ctx: Context[ServerSession, AppContext] | None = None,
+    ctx: Context[AppContext, Any] | None = None,
 ) -> str:
     """
     Take a full-screen screenshot and save it to the current project.

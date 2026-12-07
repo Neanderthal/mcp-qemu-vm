@@ -1,18 +1,30 @@
 # MCP Authoring — how to write tools in this server
 
 Guidance for changing `server.py` as an MCP server, current to spec revision
-**2026-07-28** and the `mcp` package (bundled FastMCP) this project pins. Read
+**2026-07-28** and the `mcp` package (v2 `MCPServer`) this project uses. Read
 `architecture.md` for the component map; this file is about MCP conventions.
 
 ## SDK and versions
 
-- This server uses the **v1 FastMCP API bundled in the official `mcp` package**
-  (`from mcp.server.fastmcp import ...`), not the standalone `fastmcp` package.
-- **`mcp` is pinned `<2`** in `requirements.txt` and `pyproject.toml` for a
-  reason: `mcp` 2.x removed `mcp.server.fastmcp` (FastMCP was renamed to
-  `MCPServer`), so a fresh unpinned install pulls 2.x and the server fails to
-  import. Don't loosen the pin without migrating the code. Currently resolves to
-  `mcp` 1.30.
+- This server uses the **v2 `MCPServer` API in the official `mcp` package**:
+  `from mcp.server.mcpserver import Context, MCPServer`. It was migrated off the
+  v1 FastMCP API (`mcp.server.fastmcp`, removed in `mcp` 2.x).
+- **`mcp` is pinned `>=2`** in `requirements.txt` and `pyproject.toml`. Don't
+  downgrade without reverting the migration. Currently resolves to `mcp` 2.3.
+- v1→v2 gotchas that bit this migration, in case of future SDK moves:
+  - `Context` is generic `Context[LifespanContextT, RequestT]` — the type-param
+    order flipped from v1's `Context[SessionT, LifespanContextT]`. Here that's
+    `Context[AppContext, Any]`.
+  - `ctx.request_context.lifespan_context` is **unchanged** — still how a tool
+    reaches `AppContext`. (`ctx.fastmcp` → `ctx.mcp_server` if you ever need it.)
+  - `ctx` is still injected when typed `Context[...] | None = None`; it does not
+    leak into the input schema. The `@tool()` wrapper's `functools.wraps` keeps
+    this working.
+  - `mcp.run()` still defaults to stdio; transport kwargs moved from the
+    constructor to `run()`.
+  - On the wire, results carry `isError`, but the v2 Python `CallToolResult`
+    object exposes it as `is_error` (snake_case) — matters only in test harness
+    code, not in tools.
 - Single registration path: `~/.claude/mcp.json` → project `.venv/bin/python`.
   There is no second definition anymore (a duplicate pyenv one was removed).
 
