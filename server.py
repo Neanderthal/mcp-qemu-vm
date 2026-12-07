@@ -460,9 +460,44 @@ class ZoomRegion:
     scale: float  # magnification factor
 
 
+class LazySSH:
+    """Lazy wrapper around asyncssh.SSHClientConnection so MCP server startup
+    succeeds even when the VM is powered off, and connects on first SSH command."""
+
+    def __init__(self, app_ctx: "AppContext") -> None:
+        self._app_ctx = app_ctx
+        self._conn: asyncssh.SSHClientConnection | None = None
+
+    async def _get(self) -> asyncssh.SSHClientConnection:
+        if self._conn is not None:
+            is_closed = getattr(self._conn, "is_closed", None)
+            if callable(is_closed) and is_closed():
+                self._conn = None
+        if self._conn is None:
+            self._conn = await connect_ssh()
+            self._app_ctx.calibration = await _calibrate_display(self._conn)
+        return self._conn
+
+    async def run(self, *args, **kwargs):
+        conn = await self._get()
+        return await conn.run(*args, **kwargs)
+
+    @asynccontextmanager
+    async def start_sftp_client(self):
+        conn = await self._get()
+        async with conn.start_sftp_client() as sftp:
+            yield sftp
+
+    async def close(self) -> None:
+        if self._conn is not None:
+            self._conn.close()
+            await self._conn.wait_closed()
+            self._conn = None
+
+
 @dataclass
 class AppContext:
-    ssh: asyncssh.SSHClientConnection
+    ssh: asyncssh.SSHClientConnection | LazySSH
     calibration: DisplayCalibration
     project: Project | None = None
     last_zoom: ZoomRegion | None = None  # set by zoom(), used by click_zoomed()
@@ -1010,13 +1045,16 @@ def _scale_output(cal: DisplayCalibration, x: int, y: int) -> tuple[int, int]:
 
 @asynccontextmanager
 async def lifespan(server: FastMCP) -> AsyncIterator[AppContext]:
-    ssh = await connect_ssh()
-    calibration = await _calibrate_display(ssh)
+    app_ctx = AppContext(
+        ssh=None,  # type: ignore[arg-type]
+        calibration=DisplayCalibration(0, 0, 0, 0, 1.0, 1.0),
+    )
+    lazy_ssh = LazySSH(app_ctx)
+    app_ctx.ssh = lazy_ssh
     try:
-        yield AppContext(ssh=ssh, calibration=calibration)
+        yield app_ctx
     finally:
-        ssh.close()
-        await ssh.wait_closed()
+        await lazy_ssh.close()
 
 
 mcp = FastMCP("QemuVMControl", lifespan=lifespan)
