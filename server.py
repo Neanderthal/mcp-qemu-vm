@@ -27,7 +27,9 @@ VM_DESKTOP_USER = os.getenv("VM_DESKTOP_USER", "")  # if different from VM_USER
 # multi-byte sequence". Forcing LC_ALL here makes type_text work for non-ASCII.
 VM_LOCALE = os.getenv("VM_LOCALE", "C.UTF-8")
 
-PROJECTS_DIR = pathlib.Path("data/projects")
+_SERVER_DIR = pathlib.Path(__file__).resolve().parent
+_DEFAULT_PROJECTS_DIR = _SERVER_DIR / "data" / "projects"
+PROJECTS_DIR = pathlib.Path(os.getenv("QEMU_VM_DATA_DIR", _DEFAULT_PROJECTS_DIR))
 PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
 
 # Every legitimate xdotool key name (Return, BackSpace, Ctrl, F12, KP_Enter, space)
